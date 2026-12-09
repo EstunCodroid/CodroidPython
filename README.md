@@ -80,6 +80,14 @@ python3 demo.py
 | `MovCSync(middle, target, speed, acc, wait?)` | 阻塞式圆弧运动 |
 | `MoveSync(instructions, wait?)` | 阻塞式路径执行 |
 
+### 关节偏移（2.1.11+）
+
+```python
+# 关节空间逐轴相加（对应指令手册 jointRel），结果在 db 中
+response = robot.CalculateRelativeJointPose(jp=[0, 0, 90, 0, 90, 0], offset=[90, 0, 0, 0, 0, 0])
+print(response.db)  # [90.0, 0.0, 90.0, 0.0, 90.0, 0.0]
+```
+
 ### 坐标系转换（2.1.7+）
 
 ```python
@@ -173,12 +181,18 @@ with CodroidClient(host="192.168.1.136") as robot:
 PYTHONPATH=src python examples/08_move.py --robot 192.168.8.136
 PYTHONPATH=src python examples/15_sync_motion.py --robot 192.168.8.136
 PYTHONPATH=src python examples/14_robot_parameters.py --robot 192.168.8.136
+PYTHONPATH=src python examples/17_calculate_relative_joint_pose.py --robot 192.168.8.136 --local-ip 192.168.8.150
+PYTHONPATH=src python examples/18_calculate_relative_pose.py --robot 192.168.8.136 --local-ip 192.168.8.150
+PYTHONPATH=src python examples/19_force_assembly.py --robot 192.168.8.136 --dry-run
+PYTHONPATH=src python examples/20_force_api_check.py --robot 192.168.8.136
 PYTHONPATH=src python examples/codroid_test.py motion
 PYTHONPATH=src python examples/codroid_test.py s20
 PYTHONPATH=src python examples/codroid_test.py robotparam
 ```
 
 机器人设置（协议 19.x）：`GetRobotParameters`、`SetToolFrame`、`SetDefaultToolId` 等见 `examples/14_robot_parameters.py`。
+
+力控工艺包（协议 20.x）：场景演示见 `examples/16_force_control.py`，19 个接口逐个自测（出汇总表）见 `examples/20_force_api_check.py`，接口说明见 [docs/09-api-reference-force-control.md](docs/09-api-reference-force-control.md)。
 
 寄存器与 S20 运动常量见仓库根目录 `AGENTS.md` §5.1。
 

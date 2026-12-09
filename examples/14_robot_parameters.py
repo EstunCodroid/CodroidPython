@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """
-示例 14 — 机器人设置参数（协议 19.2~19.7）
+示例 14 — 机器人设置参数（当前 API：Robot/getTools / setTools 等）
 
 【目的】
-  演示与 C# ``CodroidTest robotparam``、C++ ``06_robot_parameters.cpp`` 对齐的 API：
-  - ``GetRobotParameters``（19.7）
-  - ``SetToolFrame`` / ``SetPayloadFrame`` / ``SetUserCoordinateFrame``（先 Get 再 patch，仅 1~15）
-  - ``SetDefaultToolId`` 等仅改默认编号（0~15，无需先 Get）
-  - 校验 id=0 不可通过 ``Set*Frame`` 写入
+  演示当前 Python SDK 的工具 / 用户坐标系设置接口：
+  - ``GetTools`` / ``GetCoordinates``：读取工具表、坐标系列表与默认编号
+  - 单槽位修改：先 ``GetTools`` 再 patch，最后 ``SetTools`` 整表下发（仅 1~15）
+  - ``SetDefaultTool`` 仅改默认工具编号（0~15，无需先 Get）
+  - 校验 id=0 为保留项，不可通过工具表写入
 
 【前置条件】
   - TCP 已连控制器（端口 9001）
-  - 固件建议 ≥ 2.3.3.43（与 C++ SDK 说明一致）
+  - 固件支持 ``Robot/getTools`` 等接口
   - 确认现场无其它程序占用 Tool[2] 等演示槽位
 
 【涉及协议】
-  - ``Robot/GetRobotParameter`` → ``RobotParameters``
-  - ``Robot/SaveRobotParameter``（默认编号、整表或单槽合并后下发）
+  - ``Robot/getTools`` → ``db.defaultToolId`` + 16 项 ``Tool``
+  - ``Robot/setTools``（整表 + ``defaultToolId``）
+  - ``Robot/setDefaultTool``、``Robot/getCoordinates``
   - 本示例**不**调用 ``SetCollisionSensitivity`` / ``SetPayload``，避免改变碰撞灵敏度与当前负载编号
 
 【运行】
@@ -32,53 +33,95 @@
     python examples/14_robot_parameters.py --robot 192.168.8.136 --no-restore
 
 【注意】
-  - ``SetPayload``（``Robot/setPayload``）与 ``SetPayloadFrame``（负载表）不同，勿混淆
-  - Tool[0] / Payload[0] / Coordinate[0] 在控制器侧为只读全零，SDK 拒绝 ``Set*Frame(0, ...)``
+  - ``SetPayload``（``Robot/setPayload``）与负载表不同，勿混淆
+  - Tool[0] / Coordinate[0] 为只读项，示例在 ``SetTools`` 前拒绝 id=0；
+    当前 API 未提供负载表读取接口，因此只读取工具 / 坐标系列表
 """
 from __future__ import annotations
 
 import argparse
 import sys
-from typing import Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from codroid import (
     CodroidControlInterface,
     InitConsoleUtf8,
     PrintBanner,
     RobotFrame,
-    RobotParameters,
 )
 from codroid.exceptions import CodroidError
+from codroid.robot_settings import validate_frame_id_matches, validate_writable_frame_id
+
+FrameTable = Tuple[int, List[Dict[str, Any]]]
 
 
-def _find_tool(frames: Sequence[RobotFrame], frame_id: int) -> Optional[RobotFrame]:
+def _read_tools(robot: CodroidControlInterface) -> FrameTable:
+    """GetTools → (defaultToolId, Tool 表)。"""
+    db = robot.GetTools().db or {}
+    return int(db.get("defaultToolId", 0)), [dict(f) for f in db.get("Tool") or []]
+
+
+def _read_coordinates(robot: CodroidControlInterface) -> FrameTable:
+    """GetCoordinates → (defaultCoordinateId, Coordinate 表)。"""
+    db = robot.GetCoordinates().db or {}
+    frames = [dict(f) for f in db.get("Coordinate") or []]
+    return int(db.get("defaultCoordinateId", 0)), frames
+
+
+def _find_frame(
+    frames: Sequence[Mapping[str, Any]], frame_id: int
+) -> Optional[Mapping[str, Any]]:
     for f in frames:
-        if f.id == frame_id:
+        if int(f.get("id", -1)) == frame_id:
             return f
     return None
 
 
-def _print_summary(label: str, p: RobotParameters) -> None:
-    """打印默认编号与表长度；若有 Tool[2] 则打印其位姿。"""
+def _set_tool_frame(
+    robot: CodroidControlInterface, frame_id: int, frame: RobotFrame
+) -> None:
+    """对应旧 ``SetToolFrame``：GetTools → patch 单槽 → SetTools 整表下发。"""
+    validate_writable_frame_id(frame_id)
+    validate_frame_id_matches(frame_id, frame)
+
+    default_tool_id, tools = _read_tools(robot)
+    index = next(
+        (i for i, f in enumerate(tools) if int(f.get("id", -1)) == frame_id), -1
+    )
+    if index < 0:
+        raise CodroidError(f"控制器 Tool 表中未找到 id={frame_id}。")
+
+    # 保留控制器返回的其它字段（name / xOffset 等），只覆盖位姿六项
+    merged = dict(tools[index])
+    merged.update(frame.to_dict())
+    tools[index] = merged
+    tools.sort(key=lambda f: int(f.get("id", -1)))
+    robot.SetTools(default_tool_id, tools)
+
+
+def _print_summary(
+    label: str,
+    default_tool_id: int,
+    tools: Sequence[Mapping[str, Any]],
+    default_coord_id: int,
+    coordinates: Sequence[Mapping[str, Any]],
+) -> None:
+    """打印默认编号与表长度；若有 Tool[0] / Tool[2] 则打印其位姿。"""
     print(f"--- {label} ---")
-    print(
-        f"  defaultToolId={p.default_tool_id}, "
-        f"defaultPayloadId={p.default_payload_id}, "
-        f"defaultCoordinateId={p.default_coordinate_id}, "
-        f"maxPayload={p.max_payload}"
-    )
-    print(
-        f"  Tool={len(p.tool)}, Payload={len(p.payload)}, "
-        f"Coordinate={len(p.coordinate)}"
-    )
-    t0 = _find_tool(p.tool, 0)
+    print(f"  defaultToolId={default_tool_id}, defaultCoordinateId={default_coord_id}")
+    print(f"  Tool={len(tools)}, Coordinate={len(coordinates)}")
+
+    t0 = _find_frame(tools, 0)
     if t0 is not None:
-        print(f"  Tool[0]（只读基准）: x={t0.x}, y={t0.y}, z={t0.z}")
-    t2 = _find_tool(p.tool, 2)
+        print(
+            f"  Tool[0]（只读基准）: x={t0.get('x', 0)}, "
+            f"y={t0.get('y', 0)}, z={t0.get('z', 0)}"
+        )
+    t2 = _find_frame(tools, 2)
     if t2 is not None:
         print(
-            f"  Tool[2]: x={t2.x}, y={t2.y}, z={t2.z}, "
-            f"a={t2.a}, b={t2.b}, c={t2.c}"
+            f"  Tool[2]: x={t2.get('x', 0)}, y={t2.get('y', 0)}, z={t2.get('z', 0)}, "
+            f"a={t2.get('a', 0)}, b={t2.get('b', 0)}, c={t2.get('c', 0)}"
         )
 
 
@@ -91,22 +134,21 @@ def run_robot_parameters_demo(
     """
     与 C# ``RunRobotParameterTest`` 相同步骤；``restore=True`` 时恢复 Tool 槽位原值。
     """
-    # --- 步骤 1：读取完整设置界面快照（19.7）---
-    print("\n[1] GetRobotParameters")
-    before = robot.GetRobotParameters()
-    _print_summary("初始参数", before)
+    # --- 步骤 1：读取工具 / 坐标系列表 ---
+    print("\n[1] GetTools / GetCoordinates")
+    default_tool_id, tools = _read_tools(robot)
+    default_coord_id, coordinates = _read_coordinates(robot)
+    _print_summary("初始参数", default_tool_id, tools, default_coord_id, coordinates)
+    print("  注: 当前 API 无负载表读取接口；未调用 SetPayload，负载状态不变。")
 
-    orig_tool = _find_tool(before.tool, demo_tool_id)
+    orig_tool = _find_frame(tools, demo_tool_id)
     if orig_tool is None:
         raise CodroidError(f"控制器 Tool 表中未找到 id={demo_tool_id}。")
 
-    # --- 步骤 2：id=0 不可写（19.4 约束）---
-    print(f"\n[2] SetToolFrame(0) 应被 SDK 拒绝")
+    # --- 步骤 2：id=0 不可写 ---
+    print("\n[2] SetToolFrame(0) 应被 SDK 拒绝")
     try:
-        robot.SetToolFrame(
-            0,
-            RobotFrame(id=0, x=1, y=0, z=0, a=0, b=0, c=0),
-        )
+        _set_tool_frame(robot, 0, RobotFrame(id=0, x=1, y=0, z=0, a=0, b=0, c=0))
         print("  错误：SetToolFrame(0) 未抛异常。", file=sys.stderr)
         raise SystemExit(1)
     except CodroidError as ex:
@@ -115,38 +157,36 @@ def run_robot_parameters_demo(
     # --- 步骤 3：修改单个工具坐标系（协议文档示例 x=15, y=20）---
     print(f"\n[3] SetToolFrame({demo_tool_id}) — 与 C# CodroidTest 一致")
     demo_frame = RobotFrame(
-        id=demo_tool_id,
-        x=15.0,
-        y=20.0,
-        z=orig_tool.z,
-        a=orig_tool.a,
-        b=orig_tool.b,
-        c=orig_tool.c,
+        id=demo_tool_id, x=15.0, y=20.0,
+        z=float(orig_tool.get("z", 0)), a=float(orig_tool.get("a", 0)),
+        b=float(orig_tool.get("b", 0)), c=float(orig_tool.get("c", 0)),
     )
-    res = robot.SetToolFrame(demo_tool_id, demo_frame)
-    if not res.is_success:
-        raise CodroidError(f"SetToolFrame 失败: {res.err}")
-    print("  已下发 Tool[2] x=15 y=20")
+    _set_tool_frame(robot, demo_tool_id, demo_frame)
+    print(f"  已下发 Tool[{demo_tool_id}] x=15 y=20")
 
-    after_tool = robot.GetRobotParameters()
-    t2 = _find_tool(after_tool.tool, demo_tool_id)
+    _, tools_after = _read_tools(robot)
+    t2 = _find_frame(tools_after, demo_tool_id)
     if t2:
-        print(f"  读回 Tool[{demo_tool_id}]: x={t2.x}, y={t2.y}, z={t2.z}")
-    t0 = _find_tool(after_tool.tool, 0)
+        print(
+            f"  读回 Tool[{demo_tool_id}]: x={t2.get('x', 0)}, "
+            f"y={t2.get('y', 0)}, z={t2.get('z', 0)}"
+        )
+    t0 = _find_frame(tools_after, 0)
     if t0:
-        print(f"  Tool[0] 仍为: x={t0.x}, y={t0.y}（须保持全零）")
+        print(
+            f"  Tool[0] 仍为: x={t0.get('x', 0)}, "
+            f"y={t0.get('y', 0)}（须保持全零）"
+        )
 
-    # --- 步骤 4：仅改默认工具编号（19.3，0~15，无需先 Get）---
-    print(f"\n[4] SetDefaultToolId({demo_tool_id})")
-    res_def = robot.SetDefaultToolId(demo_tool_id)
-    if not res_def.is_success:
-        raise CodroidError(f"SetDefaultToolId 失败: {res_def.err}")
-    p_def = robot.GetRobotParameters()
-    print(f"  读回 defaultToolId={p_def.default_tool_id}")
+    # --- 步骤 4：仅改默认工具编号（0~15）---
+    print(f"\n[4] SetDefaultTool({demo_tool_id})")
+    robot.SetDefaultTool(demo_tool_id)
+    default_after, _ = _read_tools(robot)
+    print(f"  读回 defaultToolId={default_after}")
 
     if restore:
-        print(f"\n[恢复] SetToolFrame({demo_tool_id}) 写回原值")
-        robot.SetToolFrame(demo_tool_id, orig_tool)
+        print(f"\n[恢复] SetTools({demo_tool_id}) 写回原值")
+        _set_tool_frame(robot, demo_tool_id, RobotFrame.from_mapping(orig_tool))
         # 默认编号是否恢复由现场决定；此处仅恢复 Tool 数值
         print("  Tool 槽位已恢复；defaultToolId 未自动改回，请按需手动设置。")
 
@@ -154,10 +194,8 @@ def run_robot_parameters_demo(
 
 
 def main(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(
-        description="Robot settings 19.x demo (Get/SaveRobotParameter)"
-    )
-    p.add_argument("--robot", default="192.168.8.136", help="控制器 IP")
+    p = argparse.ArgumentParser(description="Robot settings demo (getTools / setTools)")
+    p.add_argument("--robot", default="192.168.1.136", help="控制器 IP")
     p.add_argument(
         "--demo-tool-id",
         type=int,
@@ -178,7 +216,7 @@ def main(argv: list[str]) -> int:
 
     PrintBanner("14 — Robot parameters (19.x)", subtitle=args.robot)
     print(
-        "  将修改 Tool[{}] 并 SetDefaultToolId({})；"
+        "  将修改 Tool[{}] 并 SetDefaultTool({})；"
         "确认无冲突后再跑。".format(args.demo_tool_id, args.demo_tool_id)
     )
 

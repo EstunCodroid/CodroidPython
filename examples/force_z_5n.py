@@ -48,9 +48,13 @@ def main():
         robot.MovLSync(bl, 100, 500)
         print("✓ 已到达起点")
 
-        # 第二步：配参并启动力控
-        robot.InitForceControl(
+        # 第二步：配参并启动力控（initForceCtrl → initConstForce → enableConstForce）
+        robot.InitForceCtrl(
             frame=ForceFrame.TCP,
+            # 阻尼 D：抑制振荡，单位 N·s/m、N·m·s/rad（不传取默认 [250,250,250,7.5,7.5,7.5]）
+            damping=[250, 250, 250, 7.5, 7.5, 7.5],
+        )
+        robot.InitConstForce(
             axis_mode=[
                 ForceAxisMode.POSITION,  # X: 位控
                 ForceAxisMode.POSITION,  # Y: 位控
@@ -59,18 +63,10 @@ def main():
                 ForceAxisMode.POSITION,  # RY: 位控
                 ForceAxisMode.POSITION,  # RZ: 位控
             ],
-            constant_force={
-                # 期望力/力矩：[Fx, Fy, Fz, Mx, My, Mz]，单位 N / N·m
-                "desiredForce": [0, 0, 2, 0, 0, 0],
-                # 刚度 K：纯力跟踪取 0，单位 N/m、N·m/rad
-                "stiffness": [0, 0, 0, 0, 0, 0],
-                # 阻尼 D：抑制振荡，单位 N·s/m、N·m·s/rad
-                "damping": [250, 250, 250, 7.5, 7.5, 7.5],
-                # 质量 M：导纳算法须 >0，单位 kg、kg·m²
-                "mass": [2.5, 2.5, 2.5, 0.15, 0.15, 0.15],
-            },
+            # 期望力/力矩：[Fx, Fy, Fz, Mx, My, Mz]，单位 N / N·m
+            desired_force=[0, 0, 2, 0, 0, 0],
         )
-        robot.StartForceControl()
+        robot.EnableConstForce()
         print("✓ 力控已启动（Z 轴 2N）")
 
         # 第三步：正方形环绕（两圈回起点）
@@ -87,7 +83,7 @@ def main():
         print("✓ 环绕完成")
 
         # 退出力控
-        robot.StopForceControl(smooth_time_ms=500)
+        robot.StopForceCtrl(smooth_time_ms=-1)
         print("✓ 力控已退出")
 
         # 下电

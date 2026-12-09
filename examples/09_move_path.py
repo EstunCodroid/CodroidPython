@@ -44,40 +44,40 @@ from codroid import (
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description="Move(path) with MoveInstruction")
-    p.add_argument("--robot", default="192.168.8.136", help="控制器 IP")
+    p.add_argument("--robot", default="192.168.1.136", help="控制器 IP")
     args = p.parse_args(argv)
 
     PrintBanner("09 — Move path", subtitle=args.robot)
 
     # 预先构建路径：勿手写 type/targetPoint，用工厂保证 jp/cp 互斥
     path = [
-        MoveInstruction.MovJ(JointPoint.Degrees([0, 0, 90, 0, 90, 0]), speed=60, acc=150),
+        MoveInstruction.MovJ(JointPoint.Degrees([181.69,26.697,65.014,60.596,93.653,-119.226]), speed=60, acc=150),
         MoveInstruction.MovL(
-            CartesianPoint.MmDeg([927.51,214.488,486.526,179.999,0,-89.999]),
+            CartesianPoint.MmDeg([-501.657,-119.821,382.116,143.746,-43.578,-136.041]),
             speed=500,
             acc=1500,
             blend=30,
         ),
         MoveInstruction.MovL(
-            CartesianPoint.MmDeg([927.51,214.488,886.526,179.999,0,-89.999]),
+            CartesianPoint.MmDeg([-492.648,-119.551,470.908,128.506,-52.796,-124.616]),
             speed=500,
             acc=1500,
             blend=30,
         ),
         MoveInstruction.MovL(
-            CartesianPoint.MmDeg([927.51,214.488,486.526,179.999,0,-89.999]),
+            CartesianPoint.MmDeg([-507.945,-78.869,451.952,138.829,-49.366,-135.135]),
             speed=500,
             acc=1500,
             blend=30,
         ),
         MoveInstruction.MovL(
-            CartesianPoint.MmDeg([927.51,214.488,886.526,179.999,0,-89.999]),
+            CartesianPoint.MmDeg([-483.014,-119.265,422.925,139.098,-46.976,-132.737]),
             speed=500,
             acc=1500,
             blend=30,
         ),
         MoveInstruction.MovJ(
-            JointPoint.Degrees([0, 0, 90, 0, 90, 0]),
+            JointPoint.Degrees([176.298,31.411,43.794,53.403,90.42,-119.226]),
             speed=60,
             acc=150,
             relative_blend=80,

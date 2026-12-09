@@ -237,6 +237,31 @@ response = robot.CalculateRelativePose(
 print(f"偏移后位姿: {response.db}")
 ```
 
+### CalculateRelativeJointPose
+
+```python
+def CalculateRelativeJointPose(
+    self,
+    jp: Sequence[float],
+    offset: Sequence[float],
+) -> CommonResponse
+```
+
+关节坐标偏移计算
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `jp` | `Sequence[float]` | 6 个关节角（度） |
+| `offset` | `Sequence[float]` | 关节偏移量 `[d1..d6]`（度），与 `jp` 逐轴相加 |
+
+```python
+response = robot.CalculateRelativeJointPose(
+    jp=[0, 0, 90, 0, 90, 0],
+    offset=[90, 0, 0, 0, 0, 0],
+)
+print(f"偏移后关节角: {response.db}")
+```
+
 ---
 
 ## ConsoleUtf8

@@ -44,8 +44,8 @@ from codroid import (
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description="Sync (blocking) motion demo")
-    p.add_argument("--robot", default="192.168.8.136", help="控制器 IP")
-    p.add_argument("--local-ip", default="192.168.8.150", help="本机 IP（CRI）")
+    p.add_argument("--robot", default="192.168.1.136", help="控制器 IP")
+    p.add_argument("--local-ip", default="192.168.1.151", help="本机 IP（CRI）")
     p.add_argument("--udp-port", type=int, default=18888, help="本机 UDP 端口")
     p.add_argument("--debug", action="store_true", help="打印 JSON")
     args = p.parse_args(argv)
@@ -54,7 +54,7 @@ def main(argv: list[str]) -> int:
 
     joint_home = JointPoint.Degrees([0, 0, 0, 0, 0, 0])
     joint_pose = JointPoint.Degrees([0, 0, 90, 0, 90, 0])
-    cart_p1 = CartesianPoint.MmDeg([927.511, 214.489, 486.524, 179.999, 0.0, -89.999])
+    cart_p1 = CartesianPoint.MmDeg([203.944, 236.473, 779.287, -141.95, -2.878, -62.011])
 
     try:
         with CodroidControlInterface(
@@ -96,7 +96,7 @@ def main(argv: list[str]) -> int:
             # 3. MovJSync + CartesianPoint — 关节插补到 TCP
             # -----------------------------------------------------------------
             PrintBanner("[3] MovJSync + CartesianPoint")
-            cart_ref = CartesianPoint.MmDeg([927.516, 214.489, 800.0, 180.0, 0.0, -89.999])
+            cart_ref = CartesianPoint.MmDeg([-178.115, 138.111, 257.524, -179.999, 0.0, -24.999])
             robot.MovJSync(cart_ref, speed=40, acceleration=100)
             print("  ✓ 到达目标\n")
 

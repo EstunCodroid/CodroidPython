@@ -249,7 +249,7 @@ class CriStreamHandler:
                 if self.extra_axis_count > 0:
                     fmt = f"<{self.extra_axis_count}{self.float_fmt}"
                     raw_ep = struct.unpack_from(fmt, data, offset)
-                    res.extra_axis_pos = [_round_away_from_zero(q) for q in raw_ep]
+                    res.extra_axis_pos = [_round_away_from_zero(q, 6) for q in raw_ep]
                     offset += self.extra_axis_count * self.float_size
 
         except struct.error as e:

@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence
 
 from .define import MotionType, MovePoint
+from .exceptions import CodroidError
 
 # 与 C++ 默认参考关节一致（度）
 DEFAULT_RJ: List[float] = [20.0, 20.0, 20.0, 20.0, 20.0, 20.0]
@@ -44,6 +45,10 @@ def pack_move_point(point: MovePoint) -> Dict[str, Any]:
 
     if _non_empty(point.ep):
         out["ep"] = [float(x) for x in point.ep]  # type: ignore[union-attr]
+    if _non_empty(point.positioner_axis_pos):
+        out["positionerAxisPos"] = [float(x) for x in point.positioner_axis_pos]  # type: ignore[union-attr]
+    if _non_empty(point.linear_guide_axis_pos):
+        out["linearGuideAxisPos"] = [float(x) for x in point.linear_guide_axis_pos]  # type: ignore[union-attr]
 
     return out
 
@@ -84,3 +89,25 @@ def pack_instruction(
         item["tool"] = [float(x) for x in tool]
 
     return item
+
+
+def joint_rel(jp: Sequence[float], offset: Sequence[float]) -> List[float]:
+    """
+    关节偏移：关节空间逐轴相加 ``newJp = jp + offset``（指令手册 3.4.15 ``jointRel``）。
+
+    Args:
+        jp (Sequence[float]): 当前关节角 [j1...j6]（度）。
+        offset (Sequence[float]): 关节偏移量 [d1...d6]（度）。
+
+    Returns:
+        List[float]: 偏移后的关节角（度）。
+
+    Raises:
+        CodroidError: ``jp`` 与 ``offset`` 长度不一致。
+    """
+    if len(jp) != len(offset):
+        raise CodroidError(
+            f"jp 与 offset 长度必须一致，收到 {len(jp)} vs {len(offset)} / "
+            "jp and offset must have the same length"
+        )
+    return [float(a) + float(b) for a, b in zip(jp, offset)]

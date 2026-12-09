@@ -373,3 +373,23 @@ opts = MotionWaitOptions(
 )
 robot.MovJSync(target, speed=50, acc=500, wait=opts)
 ```
+
+---
+
+## 运动暂停状态防护
+
+控制器在运动执行中报错时，会把当前运动置为「暂停」状态；此时内核只接受
+`ResumeRobotMotion` 与 `StopRobotMove`。若直接下发新运动，控制器会在旧暂停
+轨迹未清理的情况下重新规划，表现为**指令跳变**。
+
+SDK 在本地维护该状态并自动处理：
+
+1. `Move` / `MovJ` / `MovL` / `MovC` / `MovCircle` / `MoveTo` / `StartJog` 下发前，
+   若存在暂停中的运动，自动先 `Robot/stop`，等待 CRI 确认停稳后再下发新运动；
+2. 运动不处于暂停状态时，不会额外发送 `Robot/stop`；
+3. `StopRobotMove` 在空闲状态下会被本地吞掉（点动中自动改用 `StopJog`），
+   避免「每次 mov 前先 stop」给控制器下发多余停止指令导致「点动 → stop → 运动」跳变；
+4. 确需强制停止正在执行的运动（例如无 CRI 时）使用 `StopRobotMove(force=True)`。
+
+暂停状态由以下信号置位：运动指令被控制器拒绝、`PauseRobotMotion`、CRI 运动过程中
+的碰撞 / 报警；由 `StopRobotMove`、`ResumeRobotMotion`、`SwitchOn` / `SwitchOff` 清除。

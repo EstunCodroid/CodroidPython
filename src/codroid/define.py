@@ -124,6 +124,10 @@ class RS485BaudRate(IntEnum):
     B115200 = 115200
     B128000 = 128000
     B230400 = 230400
+    B460800 = 460800
+    B921600 = 921600
+    B1000000 = 1000000
+    B2000000 = 2000000
 
 
 class RS485StopBits(IntEnum):
@@ -168,43 +172,157 @@ class ForceHealth(IntEnum):
     PACKET_LOSS = 4 # 丢包超限
 
 
+class ForceSessionState(IntEnum):
+    """力控会话状态 / Force control session state."""
+
+    DISABLED = 0      # 未进入
+    PENDING = 1       # 进入中
+    STOPPING = 2      # 退出中
+    SWITCHING = 3     # 模式切换中
+    ERROR = 4         # 异常
+    COMPLIANCE = 10   # 柔顺运行中
+    CONST_FORCE = 11  # 恒力运行中
+    CONTACT = 12      # 接触运行中
+    SEARCH = 13       # 搜孔运行中
+
+
+class ForceMode(IntEnum):
+    """力控工艺模式 / Force control process mode (切换中为目标模式)."""
+
+    NONE = 0
+    COMPLIANCE = 1  # 柔顺
+    CONST_FORCE = 2 # 恒力
+    CONTACT = 3     # 接触
+    SEARCH = 4      # 搜孔
+
+
+class ForceErrorFlags(IntFlag):
+    """力控错误标志 / Force control error flags (非零时 state == ERROR)."""
+
+    NONE = 0
+    OVERFORCE = 1        # bit0 过力，解除后自动清除
+    CONTACT_MISS = 2     # bit1 扎空，粘性
+    SEARCH_TIMEOUT = 4   # bit2 搜孔超时，粘性
+
+
 @dataclass
 class ForceControlState:
     """力控实时状态 / Force control real-time state (returned by GetForceState).
 
     六维顺序: [X, Y, Z, RX, RY, RZ]
-    力/力矩: N / N·m
+    力/力矩: N / N·m，位移: mm，姿态: deg
     """
 
+    inited: bool = False                # 已调用 InitForceCtrl
+    inited_mode_mask: int = 0           # 已配表掩码（bit=工艺模式号，实测 2.4.1.29）
     enabled: bool = False               # 已进入力控
-    pending: bool = False               # 已受理请求、尚未进入
-    algo: int = 0                       # 当前算法 (ForceControlAlgo)
+    state: int = 0                      # 会话状态 (ForceSessionState)
+    mode: int = 0                       # 工艺模式 (ForceMode)
+    error_flags: int = 0                # 错误标志 (ForceErrorFlags)
+    last_error: int = 0                 # 最近一次异常退出的事件码
+    is_switching: bool = False          # 切换中 (state == ForceSessionState.SWITCHING)
+    axis_mode: List[int] = field(default_factory=lambda: [0] * 6)          # 当前表轴模式 (ForceAxisMode)
     valid: bool = False                 # 外力数据有效性
-    is_contact: bool = False            # 接触判据
-    is_overforce: bool = False          # 过力判据
     health: int = 0                     # 数据健康状态 (ForceHealth)
-    wrench_tcp: List[float] = field(default_factory=lambda: [0.0] * 6)    # TCP 系外力 [Fx,Fy,Fz,Mx,My,Mz]
-    wrench_base: List[float] = field(default_factory=lambda: [0.0] * 6)   # 基座系外力
+    is_overforce: bool = False          # 过力判据
+    is_contact: bool = False            # 接触判据
+    contact_state: int = -1             # 接触子状态: -2 扎空 / -1 未启动 / 0 已接触 / 1 搜索中
+    is_found: bool = False              # 落孔判据
+    search_state: int = -1              # 搜孔子状态: -2 超时 / -1 未启动 / 0 已落孔 / 1 按压中 / 2 搜索中
+    wrench_tcp: List[float] = field(default_factory=lambda: [0.0] * 6)     # 工具系外力 [Fx,Fy,Fz,Mx,My,Mz]
+    wrench_base: List[float] = field(default_factory=lambda: [0.0] * 6)    # 基座系外力
     desired_wrench: List[float] = field(default_factory=lambda: [0.0] * 6) # 期望力 F_des
-    track_error: List[float] = field(default_factory=lambda: [0.0] * 6)   # 力跟踪误差
-    axis_mode: List[int] = field(default_factory=lambda: [0] * 6)         # 选择矩阵 S 快照
+    track_error: List[float] = field(default_factory=lambda: [0.0] * 6)    # 力跟踪误差
+    delta_pose: List[float] = field(default_factory=lambda: [0.0] * 6)     # 叠加到规划位姿的修正
 
     @classmethod
-    def from_db(cls, db: dict) -> 'ForceControlState':
+    def from_db(cls, db: Optional[dict]) -> 'ForceControlState':
         """从协议响应 db 构造 / Construct from protocol response db."""
+        db = db or {}
         return cls(
+            inited=db.get('inited', False),
+            inited_mode_mask=db.get('initedModeMask', 0),
             enabled=db.get('enabled', False),
-            pending=db.get('pending', False),
-            algo=db.get('algo', 0),
+            state=db.get('state', 0),
+            mode=db.get('mode', 0),
+            error_flags=db.get('errorFlags', 0),
+            last_error=db.get('lastError', 0),
+            is_switching=db.get('isSwitching', False),
+            axis_mode=db.get('axisMode', [0] * 6),
             valid=db.get('valid', False),
-            is_contact=db.get('isContact', False),
-            is_overforce=db.get('isOverforce', False),
             health=db.get('health', 0),
+            is_overforce=db.get('isOverforce', False),
+            is_contact=db.get('isContact', False),
+            contact_state=db.get('contactState', -1),
+            is_found=db.get('isFound', False),
+            search_state=db.get('searchState', -1),
             wrench_tcp=db.get('wrenchTcp', [0.0] * 6),
             wrench_base=db.get('wrenchBase', [0.0] * 6),
             desired_wrench=db.get('desiredWrench', [0.0] * 6),
             track_error=db.get('trackError', [0.0] * 6),
-            axis_mode=db.get('axisMode', [0] * 6),
+            delta_pose=db.get('deltaPose', [0.0] * 6),
+        )
+
+
+@dataclass
+class ContactState:
+    """接触子状态 / Contact sub-state (returned by GetContactState).
+
+    力控未初始化时控制器返回 ``success = False``，其余字段走默认值。
+    """
+
+    success: bool = True
+    msg: Optional[str] = None
+    contact_state: int = -1     # -2 扎空 / -1 未启动 / 0 已接触 / 1 搜索中
+    is_contact: bool = False    # == (contact_state == 0)
+    contact_axis: int = -1      # 0/1/2，非接触模式为 -1
+    travel: float = 0.0         # 沿按压方向行程, mm
+    contact_pose: Optional[List[float]] = None  # 判定时刻基座系位姿 (mm + RPY deg)，仅已接触后存在
+
+    @classmethod
+    def from_db(cls, db: Optional[dict]) -> 'ContactState':
+        """从协议响应 db 构造 / Construct from protocol response db."""
+        db = db or {}
+        return cls(
+            success=db.get('success', True),
+            msg=db.get('msg'),
+            contact_state=db.get('contactState', -1),
+            is_contact=db.get('isContact', False),
+            contact_axis=db.get('contactAxis', -1),
+            travel=db.get('travel', 0.0),
+            contact_pose=db.get('contactPose'),
+        )
+
+
+@dataclass
+class ForceSearchState:
+    """搜孔子状态 / Force search sub-state (returned by GetForceSearchState).
+
+    力控未初始化时控制器返回 ``success = False``，其余字段走默认值。
+    """
+
+    success: bool = True
+    msg: Optional[str] = None
+    search_state: int = -1      # -2 超时 / -1 未启动 / 0 已落孔 / 1 按压中 / 2 搜索中
+    is_found: bool = False      # == (search_state == 0)
+    hole_axis: int = -1         # 0/1/2，非搜孔模式为 -1
+    sink_depth: float = 0.0     # 相对压紧基线沿压向的沉入量, mm
+    radial_displacement: float = 0.0    # 径向位移：法面内相对搜索原点的偏离, mm；按压中为 0
+    found_pose: Optional[List[float]] = None    # 判定时刻基座系位姿 (mm + RPY deg)，仅已落孔后存在
+
+    @classmethod
+    def from_db(cls, db: Optional[dict]) -> 'ForceSearchState':
+        """从协议响应 db 构造 / Construct from protocol response db."""
+        db = db or {}
+        return cls(
+            success=db.get('success', True),
+            msg=db.get('msg'),
+            search_state=db.get('searchState', -1),
+            is_found=db.get('isFound', False),
+            hole_axis=db.get('holeAxis', -1),
+            sink_depth=db.get('sinkDepth', 0.0),
+            radial_displacement=db.get('radialDisplacement', 0.0),
+            found_pose=db.get('foundPose'),
         )
 
 
@@ -285,13 +403,17 @@ class CartesianPoint:
         )
 
 
-def _target_to_move_point(target: Union[JointPoint, CartesianPoint]) -> MovePoint:
+def _target_to_move_point(
+    target: Union[JointPoint, CartesianPoint, MovePoint],
+) -> MovePoint:
+    if isinstance(target, MovePoint):
+        return target
     if isinstance(target, JointPoint):
         return MovePoint.FromJoint(target)
     if isinstance(target, CartesianPoint):
         return MovePoint.FromCartesian(target)
     raise TypeError(
-        f"expected JointPoint or CartesianPoint, got {type(target).__name__}"
+        f"expected JointPoint, CartesianPoint or MovePoint, got {type(target).__name__}"
     )
 
 
@@ -313,11 +435,15 @@ class MovePoint:
         cp (Optional[Sequence[float]]): 笛卡尔坐标 [x,y,z,a,b,c] / Cartesian pose.
         rj (Optional[Sequence[float]]): 逆解参考关节角 / Reference joint angles for IK.
         ep (Optional[Sequence[float]]): 外部轴位置 / External axis positions.
+        positioner_axis_pos: 变位机轴位置（控制器内部字段 positionerAxisPos）。
+        linear_guide_axis_pos: 直线导轨位置（控制器内部字段 linearGuideAxisPos）。
     """
     jp: Optional[Sequence[float]] = None
     cp: Optional[Sequence[float]] = None
     rj: Optional[Sequence[float]] = None
     ep: Optional[Sequence[float]] = None
+    positioner_axis_pos: Optional[Sequence[float]] = None
+    linear_guide_axis_pos: Optional[Sequence[float]] = None
 
     @classmethod
     def FromJoint(cls, joint: JointPoint) -> MovePoint:
@@ -381,7 +507,7 @@ class MoveInstruction:
     @classmethod
     def MovJ(
         cls,
-        target: Union[JointPoint, CartesianPoint],
+        target: Union[JointPoint, CartesianPoint, MovePoint],
         speed: float,
         acc: float,
         blend: Optional[float] = None,
@@ -389,7 +515,7 @@ class MoveInstruction:
         coor: Optional[Sequence[float]] = None,
         tool: Optional[Sequence[float]] = None,
     ) -> MoveInstruction:
-        """关节运动 movJ；目标可为关节或 TCP。"""
+        """关节运动 movJ；目标可为关节、TCP 或带 ep 的 MovePoint。"""
         return cls(
             MotionType.MOVJ,
             _target_to_move_point(target),
@@ -404,7 +530,7 @@ class MoveInstruction:
     @classmethod
     def MovL(
         cls,
-        target: Union[CartesianPoint, JointPoint],
+        target: Union[CartesianPoint, JointPoint, MovePoint],
         speed: float,
         acc: float,
         blend: Optional[float] = None,
@@ -412,7 +538,7 @@ class MoveInstruction:
         coor: Optional[Sequence[float]] = None,
         tool: Optional[Sequence[float]] = None,
     ) -> MoveInstruction:
-        """直线运动 movL；目标可为 TCP 或关节。"""
+        """直线运动 movL；目标可为 TCP、关节或带 ep 的 MovePoint。"""
         return cls(
             MotionType.MOVL,
             _target_to_move_point(target),
@@ -427,8 +553,8 @@ class MoveInstruction:
     @classmethod
     def MovC(
         cls,
-        middle: CartesianPoint,
-        target: CartesianPoint,
+        middle: Union[CartesianPoint, MovePoint],
+        target: Union[CartesianPoint, MovePoint],
         speed: float,
         acc: float,
         blend: Optional[float] = None,
@@ -436,15 +562,15 @@ class MoveInstruction:
         coor: Optional[Sequence[float]] = None,
         tool: Optional[Sequence[float]] = None,
     ) -> MoveInstruction:
-        """圆弧运动 movC（中间点与目标均为 TCP）。"""
+        """圆弧运动 movC（中间点与目标均为 TCP；可传带 ep 的 MovePoint）。"""
         return cls(
             MotionType.MOVC,
-            MovePoint.FromCartesian(target),
+            _target_to_move_point(target),
             speed,
             acc,
             blend=blend,
             relative_blend=relative_blend,
-            middle=MovePoint.FromCartesian(middle),
+            middle=_target_to_move_point(middle),
             coor=coor,
             tool=tool,
         )
@@ -452,8 +578,8 @@ class MoveInstruction:
     @classmethod
     def MovCircle(
         cls,
-        middle: CartesianPoint,
-        target: CartesianPoint,
+        middle: Union[CartesianPoint, MovePoint],
+        target: Union[CartesianPoint, MovePoint],
         circle_num: int,
         speed: float,
         acc: float,
@@ -462,15 +588,15 @@ class MoveInstruction:
         coor: Optional[Sequence[float]] = None,
         tool: Optional[Sequence[float]] = None,
     ) -> MoveInstruction:
-        """整圆运动 movCircle。"""
+        """整圆运动 movCircle（可传带 ep 的 MovePoint）。"""
         return cls(
             MotionType.MOVCIRCLE,
-            MovePoint.FromCartesian(target),
+            _target_to_move_point(target),
             speed,
             acc,
             blend=blend,
             relative_blend=relative_blend,
-            middle=MovePoint.FromCartesian(middle),
+            middle=_target_to_move_point(middle),
             circle_num=circle_num,
             coor=coor,
             tool=tool,

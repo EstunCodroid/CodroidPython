@@ -42,8 +42,8 @@ from codroid import CodroidControlInterface, InitConsoleUtf8, JointPoint, PrintB
 def main(argv: list[str]) -> int:
     # ---------- 命令行：现场改 IP / 本机 CRI 绑定 ----------
     p = argparse.ArgumentParser(description="Basic connect, moveJ, CRI cache")
-    p.add_argument("--robot", default="192.168.8.136", help="控制器 IP")
-    p.add_argument("--local-ip", default="192.168.8.150", help="本机 IP（CRI 推送目标）")
+    p.add_argument("--robot", default="192.168.1.136", help="控制器 IP")
+    p.add_argument("--local-ip", default="192.168.1.152", help="本机 IP（CRI 推送目标）")
     p.add_argument(
         "--udp-port",
         type=int,

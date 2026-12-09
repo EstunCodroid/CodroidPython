@@ -10,7 +10,7 @@
   - 波特率与从站一致（示例 115200 8N1）
 
 【涉及协议】
-  - TCP Robot/rs485Init、rs485Flush、rs485Write、rs485Read
+  - TCP RS485Flange/init、RS485Flange/flush、RS485Flange/write、RS485Flange/read
 
 【运行】
   均在项目根目录 CodroidPython/ 执行。
@@ -24,20 +24,20 @@
     python examples/05_rs485.py --robot 192.168.8.136
 
 【注意】
-  - timeout 单位为毫秒（示例 1000）
-  - 无响应时 read 可能失败或 db 为空，属正常现象
+  - RS485Flange/read 不携带超时字段；无数据时 db 为空，示例通过轮询等待
 """
 from __future__ import annotations
 
 import argparse
 import sys
+import time
 
 from codroid import CodroidControlInterface, InitConsoleUtf8, RS485BaudRate, PrintBanner
 
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description="RS485 init / flush / write / read")
-    p.add_argument("--robot", default="192.168.8.136", help="控制器 IP")
+    p.add_argument("--robot", default="192.168.1.136", help="控制器 IP")
     args = p.parse_args(argv)
 
     PrintBanner("05 — RS485", subtitle=args.robot)
@@ -56,9 +56,14 @@ def main(argv: list[str]) -> int:
             print(f"发送 / TX: {cmd.hex()}")
             robot.Rs485Write(cmd)
 
-            print("读取响应（7 字节，1s 超时）/ Read...")
-            res = robot.Rs485Read(length=7, timeout=1000)
-            if res.is_success and res.db:
+            print("读取响应（7 字节）/ Read...")
+            res = None
+            for _ in range(20):
+                res = robot.Rs485Read(length=7)
+                if res.is_success and res.db:
+                    break
+                time.sleep(0.05)
+            if res is not None and res.is_success and res.db:
                 received = bytes(res.db)
                 print(f"收到 / RX (hex): {received.hex()}")
             else:

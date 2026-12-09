@@ -412,10 +412,32 @@ def ResumeRobotMotion(self) -> CommonResponse
 ### StopRobotMove
 
 ```python
-def StopRobotMove(self) -> CommonResponse
+def StopRobotMove(self, time_ms: int = 0, force: bool = False) -> CommonResponse
 ```
 
-停止当前运动。
+停止当前运动（固件 2.4.2.11+：`Robot/stop`，旧名 `Robot/stopMove`）。
+`time_ms` 为停止/减速时间（ms），以 `db.time` 下发；方法会阻塞 `time_ms + 255` ms，
+确保机器人停稳后再返回。
+
+**运动状态防护**
+
+- 当前运动处于暂停状态（运动中报错 / `PauseRobotMotion` / 碰撞或报警中断）：
+  下发 `Robot/stop` 清理暂停轨迹，随后可安全下发新运动。
+- 点动进行中：自动映射为 `StopJog`（`Robot/stop` 会破坏后续轨迹）。
+- 运动刚下发（启动宽限期内）或 CRI 确认 `InMotion`：保持原有停止能力。
+- 其余情况（空闲 / 无 CRI 可确认 / 点动刚结束）：**本地吞掉**，不下发控制器
+  （返回构造的成功响应）。这避免了「每次 mov 前先 stop」在正常状态下给控制器
+  发送多余 `Robot/stop`，导致「点动 → stop → 运动」跳变。
+- 需要强制下发 stop（例如无 CRI 时停止正在执行的运动）时传 `force=True`。
+
+```python
+robot.StopRobotMove()               # 无暂停/执行中运动时本地吞掉
+robot.StopRobotMove(force=True)     # 强制下发 Robot/stop
+```
+
+> 新运动指令（`Move` / `MovJ` / `MovL` / `MovC` / `MovCircle` / `MoveTo` / `StartJog`）
+> 下发前会自动检测暂停状态：若存在暂停中的运动，先内部 stop 并等待停稳，再下发新运动；
+> 正常状态下不会额外发送任何 stop。
 
 ---
 
@@ -854,10 +876,11 @@ def Rs485Flush(self) -> CommonResponse
 ### Rs485Read
 
 ```python
-def Rs485Read(self, length: int, timeout: int = 3000) -> CommonResponse
+def Rs485Read(self, length: int) -> CommonResponse
 ```
 
-读取 RS485 数据。`length` 最大 128 字节，`timeout` 最大 3000ms。
+读取末端 RS485 数据（`RS485Flange/read`）。`length` 范围 1~250 字节。
+返回的 `db` 为字节数组；空数组表示本次读取失败。
 
 ### Rs485Write
 
@@ -865,7 +888,7 @@ def Rs485Read(self, length: int, timeout: int = 3000) -> CommonResponse
 def Rs485Write(self, data: Union[List[int], bytes]) -> CommonResponse
 ```
 
-发送 RS485 数据。最大 127 字节。
+发送末端 RS485 数据（`RS485Flange/write`）。每个元素为 0~255 的字节值。
 
 ---
 
@@ -912,6 +935,18 @@ def CalculateRelativePose(
 ```
 
 笛卡尔坐标偏移计算。
+
+### CalculateRelativeJointPose
+
+```python
+def CalculateRelativeJointPose(
+    self,
+    jp: Sequence[float],
+    offset: Sequence[float],
+) -> CommonResponse
+```
+
+关节坐标偏移计算。
 
 ---
 

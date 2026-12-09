@@ -38,7 +38,7 @@ from codroid import CodroidControlInterface, InitConsoleUtf8, PrintBanner
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description="Run / pause / resume / stop project")
-    p.add_argument("--robot", default="192.168.8.136", help="控制器 IP")
+    p.add_argument("--robot", default="192.168.1.136", help="控制器 IP")
     p.add_argument(
         "--project-id",
         default="projectluademo",

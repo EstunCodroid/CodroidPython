@@ -116,7 +116,6 @@ PYTHONPATH=src python examples/15_sync_motion.py --robot 192.168.8.136
 
 # 机器人设置
 PYTHONPATH=src python examples/14_robot_parameters.py --robot 192.168.8.136
-```
 
 ---
 

@@ -88,8 +88,8 @@ def cartesian_with_cri_ref(
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description="MovJ/MovL four-combination demo")
-    p.add_argument("--robot", default="192.168.8.136", help="控制器 IP")
-    p.add_argument("--local-ip", default="192.168.8.150", help="本机 IP（CRI）")
+    p.add_argument("--robot", default="192.168.1.136", help="控制器 IP")
+    p.add_argument("--local-ip", default="192.168.1.150", help="本机 IP（CRI）")
     p.add_argument("--udp-port", type=int, default=18888, help="本机 UDP 端口")
     p.add_argument("--debug", action="store_true", help="打印 JSON")
     args = p.parse_args(argv)

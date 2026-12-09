@@ -1,5 +1,79 @@
 # Codroid Python SDK 版本说明
 
+## 未发布 — 运动暂停状态防护（防止指令跳变）
+
+### 行为变更
+
+- **`StopRobotMove(time_ms=0, force=False)` 仅在确有运动需要停止时下发 `Robot/stop`**：
+  - 运动处于暂停状态（运动中报错 / `PauseRobotMotion` / 碰撞或报警中断）→ 下发 stop 清理暂停轨迹；
+  - 点动进行中 → 自动映射为 `StopJog`（`Robot/stop` 会破坏后续轨迹）；
+  - 运动刚下发（启动宽限期内）或 CRI 确认 `InMotion` → 保留原有停止能力；
+  - 其余情况（空闲 / 无 CRI 可确认 / 点动刚结束）→ **本地吞掉**，不下发控制器。
+  - 需要强制停止正在执行的运动时传 `force=True`。
+
+### 新增
+
+- **运动状态防护**：`Move` / `MovJ` / `MovL` / `MovC` / `MovCircle` / `MoveTo` / `StartJog`
+  下发前自动检测暂停中的运动。若存在，内部先 `Robot/stop` 并等待 CRI 确认停稳后再下发新运动；
+  正常状态下不会额外发送 stop，避免「每次 mov 前先 stop」造成的「点动 → stop → 运动」跳变。
+- 运动报错、碰撞 / 报警中断、`PauseRobotMotion` 会标记暂停状态；`StopRobotMove`、
+  `ResumeRobotMotion`、`SwitchOn` / `SwitchOff` 会清除该状态。
+- CRI 在运动过程中上报碰撞 / 报警时，即使机器人已经停下，也会判定为暂停。
+
+---
+
+## 2.1.13 — 搜孔落孔判据改版
+
+### Breaking Change
+
+- **`InitForceSearch` 删除 `radial_force_threshold`**（协议 `radialForceThreshold`，径向力落孔判据已废弃）
+- **`ForceSearchState.lateral_offset` 更名 `radial_displacement`**（协议字段 `lateralOffset` → `radialDisplacement`，语义不变）
+- **`searchPattern.spiral` 不再接受 `direction`**：旋向改由控制器配置文件决定，报文不可设置，固定逆时针
+
+### 新增
+
+- **`InitForceSearch(radial_gap=…, radial_window_ms=…)`**：径向位移落孔判据。
+  `radial_gap` 轴孔径向间隙 (mm)，默认 0（关闭）；`radial_window_ms` 径向判定窗长 (ms)，默认 1000。
+  径向位移在窗内持续小于 `radial_gap` 即判定落孔，适用于启用搜孔时工具已在孔内的场景
+
+---
+
+## 2.1.12 — 力控接口迁移至力控工艺包 
+
+### Breaking Change
+
+- **力控改为 action 指令**：请求帧为 `{"id", "action", "ty", "db"}`（`ty = Robot/<action>`），
+  新增 `CodroidClient._send_action_command` 覆写（异步传输按 id 配对，避免与接收线程抢包）
+- **删除旧力控方法**：`FTSensorDriftCalibration`（→ `ForceCtrlZeroCalibration`）、
+  `InitForceControl`（→ `InitForceCtrl` + `InitCompliance`/`InitConstForce`/`InitContact`/`InitForceSearch`）、
+  `StartForceControl`（→ `EnableCompliance` 等）、`StopForceControl`（→ `StopForceCtrl`）
+- **`InitConstForce` 起不再接受 `mass`**；`TuneForceParams` 移除 `mass`/`kp`/`kd`，新增 `switch_time_ms`
+- **`ForceControlState` 字段变更**：移除 `pending`/`algo`，新增 `inited`/`inited_mode_mask`/`state`/`mode`/
+  `error_flags`/`last_error`/`is_switching`/`contact_state`/`is_found`/`search_state`/`delta_pose`
+
+### 新增
+
+- **四种工艺模式**：`InitCompliance` / `InitConstForce` / `InitContact` / `InitForceSearch`
+  与 `EnableCompliance` / `EnableConstForce` / `EnableContact` / `EnableForceSearch`
+- **`ForceCtrlZeroCalibration(calibration_time_ms=1000)`**：零力校准，返回 `extWrenchAfterTare`
+- **`StopForceCtrl(smooth_time_ms=-1)` / `TuneForceParams(...)`**：退出与运行中调参
+- **`SetOverforceProtection(...)` / `SetForceDataHealth(...)`**：安全参数在线配置（部分更新）
+- **`GetContactState()` / `GetForceSearchState()`**：接触/搜孔子状态，返回 `ContactState` / `ForceSearchState`
+- **`DoContact()` / `DoForceSearch()`**：阻塞式接触/搜孔（enable + 轮询到终态，返回 0 成功 / -2 失败）
+- **新枚举**：`ForceSessionState` / `ForceMode` / `ForceErrorFlags`
+- 示例 `16_force_control.py` 重写为四场景演示；`docs/09-api-reference-force-control.md` 重写
+
+---
+
+## 2.1.11 — 新增关节偏移计算
+
+### 新增
+
+- **`CalculateRelativeJointPose(jp, offset)`**：关节偏移计算（协议 `Robot/calculateRelativeJointPose`），关节空间逐轴相加，返回 `CommonResponse`（偏移后关节角在 `db` 中），对应指令手册 3.4.15 `jointRel`
+- 示例：`examples/17_calculate_relative_joint_pose.py`
+
+---
+
 ## 2.1.10 — 容差字段彻底移除
 
 ### Breaking Change

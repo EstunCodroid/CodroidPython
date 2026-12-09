@@ -9,7 +9,12 @@ from .define import (
     ForceFrame,
     ForceAxisMode,
     ForceHealth,
+    ForceSessionState,
+    ForceMode,
+    ForceErrorFlags,
     ForceControlState,
+    ContactState,
+    ForceSearchState,
 )
 from .exceptions import (
     CodroidCommandException,
@@ -93,5 +98,10 @@ __all__ = [
     "ForceFrame",
     "ForceAxisMode",
     "ForceHealth",
+    "ForceSessionState",
+    "ForceMode",
+    "ForceErrorFlags",
     "ForceControlState",
+    "ContactState",
+    "ForceSearchState",
 ]

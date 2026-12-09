@@ -9,12 +9,13 @@ import copy
 import threading
 import socket
 import time
-from typing import Any, Dict, List, Literal, Optional, Union, Sequence, cast
+from typing import Any, Dict, List, Mapping, Optional, Union, Sequence, cast
 from .async_tcp_client import JsonStreamClient
-from .exceptions import CodroidError, CodroidTimeoutError
+from .exceptions import CodroidError, CodroidNetworkError, CodroidTimeoutError
 from .define import *
 from .utils import is_valid_variable_name
-from .cri_realtime_packet_parser import CriRealtimePacketParser, CriStreamHandler
+from .cri_realtime_packet_parser import CRI_PACKET_SIZE, CriStreamHandler
+from ._motion_guard import MotionGuard
 
 
 class CodroidSession:
@@ -45,6 +46,12 @@ class CodroidSession:
         self._cri_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._last_cri_received_utc: float = 0.0  # time.monotonic() of last CRI packet
+        # 运动目标里的外部轴数量；None 时按 CRI 返回的逻辑轴数校验。
+        self._external_axis_target_count: Optional[int] = None
+        # 运动状态防护：记录暂停中的运动，保证 stop / 新运动的下发顺序正确。
+        self._motion_guard = MotionGuard()
+        # 串行化运动类指令（预清理 + 下发），避免多线程竞争导致状态错乱。
+        self._motion_op_lock = threading.RLock()
 
     def _send_command(self, ty: str, db: Any = None) -> CommonResponse:
         """
@@ -95,13 +102,16 @@ class CodroidSession:
         
         return response
 
-    def _send_action_command(self, action: str, db: Any = None) -> CommonResponse:
+    def _send_action_command(self, action: str, db: Any = None, timeout: Optional[float] = None,
+                             allow_reject: bool = False) -> CommonResponse:
         """
-        力控等 action 类型指令发送（使用 "action" 而非 "ty"）。
+        力控 action 指令发送 / Send a force-control action command.
 
         Args:
-            action (str): 动作名称，如 "initForceControl"。
-            db (Any): 请求数据。
+            action (str): 动作名称，如 "initForceCtrl"，ty 取 "Robot/<action>"。
+            db (Any): 请求数据，None 发空字典。
+            timeout (Optional[float]): 本次应答超时秒数，None 用连接默认值。
+            allow_reject (bool): True 时不因 db.success=False 抛异常（状态读取用）。
 
         Returns:
             CommonResponse: 响应对象。
@@ -113,14 +123,25 @@ class CodroidSession:
         payload: Dict[str, Any] = {
             "id": current_id,
             "action": action,
+            "ty": f"Robot/{action}",
+            "db": db if db is not None else {},
         }
-        if db is not None:
-            payload["db"] = db
 
         if self.debug:
             print(payload)
-        self._net.send(payload)
-        raw_res = self._net.receive_one()
+        sock = getattr(self._net, "_sock", None)
+        old_timeout = sock.gettimeout() if (sock is not None and timeout is not None) else None
+        if old_timeout is not None:
+            sock.settimeout(timeout)
+        try:
+            self._net.send(payload)
+            raw_res = self._net.receive_one()
+        finally:
+            if old_timeout is not None:
+                try:
+                    sock.settimeout(old_timeout)
+                except Exception:
+                    pass
         if self.debug:
             print(f"[recv]: {raw_res}")
 
@@ -130,11 +151,20 @@ class CodroidSession:
             db=raw_res.get("db"),
             err=raw_res.get("err"),
         )
-
-        if not response.is_success:
-            raise CodroidError(f"API Error [{action}]: {response.err}")
-
+        self._raise_action_failed(action, response, allow_reject)
         return response
+
+    @staticmethod
+    def _raise_action_failed(action: str, response: CommonResponse, allow_reject: bool = False):
+        """
+        力控指令失败判定 / Raise on failed force-control action.
+
+        ``err`` 非空为框架错误；``db.success == False`` 为业务拒绝（携带 msg）。
+        """
+        if response.err:
+            raise CodroidError(f"API Error [{action}]: {response.err}")
+        if not allow_reject and isinstance(response.db, dict) and response.db.get("success") is False:
+            raise CodroidError(f"力控指令 {action} 被拒绝 / rejected: {response.db.get('msg')}")
 
     # --- 连接管理 / Connection Management ---
 
@@ -168,7 +198,7 @@ class CodroidSession:
         self._cri_thread.start()
 
     def _cri_receiver_loop(self):
-        """UDP 接收循环 (固定 308 字节布局，见 AGENTS.md §2.3)"""
+        """UDP 接收循环（308 字节基础布局，兼容尾部附加轴数据）"""
         handler = CriStreamHandler(
             high_precision=True,
             mask=0xFFFF,
@@ -186,13 +216,16 @@ class CodroidSession:
                     data, addr = handler._sock.recvfrom(2048)
                     if self.debug:
                         print(f"收到来自 {addr} 的数据，长度: {len(data)} 字节")
-                    parsed = CriRealtimePacketParser.parse(data)
-                    if parsed is None:
+                    extra_bytes = len(data) - CRI_PACKET_SIZE
+                    if extra_bytes < 0 or extra_bytes % 8 != 0:
                         if self.debug:
-                            print(f"跳过非 308 字节 CRI 包: {len(data)} 字节")
+                            print(f"跳过非 308+N*8 字节 CRI 包: {len(data)} 字节")
                         continue
+                    handler.extra_axis_count = extra_bytes // 8
+                    parsed = handler.parse_packet(data)
                     self.cri_cache = parsed
                     self._last_cri_received_utc = time.monotonic()
+                    self._motion_guard.on_cri(parsed.status)
                 except socket.timeout:
                     continue
                 except Exception as e:
@@ -208,6 +241,9 @@ class CodroidSession:
         """
         try:
             self.StopCriDataPush()
+        except Exception:
+            # 连接已被对端重置时，清理阶段不应再抛异常（会掩盖原始错误）
+            pass
         finally:
             self._stop_cri_receiver()
             self._net.close()
@@ -468,7 +504,7 @@ class CodroidSession:
         parity: RS485Parity = RS485Parity.NONE
     ) -> CommonResponse:
         """
-        5.1 初始化末端 485 / Initialize RS485.
+        5.1 初始化末端 485 / Initialize RS485（协议 ``RS485Flange/init``）。
 
         Args:
             baudrate (int): 波特率 / Baud rate.
@@ -480,49 +516,44 @@ class CodroidSession:
         """
         db = {
             "baudrate": int(baudrate),
-            "stopBit": int(stop_bit),  # 确保转为整数
-            "dataBit": 8,
-            "parity": int(parity)      # 确保转为整数
+            "stopBit": int(stop_bit),
+            "parity": int(parity),
         }
-        return self._send_command("EC2RS485/init", db)
+        return self._send_command("RS485Flange/init", db)
 
     def Rs485Flush(self) -> CommonResponse:
         """
-        5.2 清空 485 读取缓存 / Flush RS485 read buffer.
+        5.2 清空 485 读取缓存 / Flush RS485 read buffer（协议 ``RS485Flange/flush``）。
 
         Returns:
             CommonResponse: 响应对象 / Response object.
         """
-        return self._send_command("EC2RS485/flushReadBuffer")
+        return self._send_command("RS485Flange/flush")
 
-    def Rs485Read(self, length: int, timeout: int = 3000) -> CommonResponse:
+    def Rs485Read(self, length: int) -> CommonResponse:
         """
-        5.3 读取 485 数据 / Read RS485 data.
+        5.3 读取 485 数据 / Read RS485 data（协议 ``RS485Flange/read``）。
 
         Args:
-            length (int): 读取字节数 (max 128) / Bytes to read (max 128).
-            timeout (int): 超时时间 ms (max 3000) / Timeout in ms (max 3000).
+            length (int): 读取字节数，最大 250 / Bytes to read (max 250).
 
         Returns:
-            CommonResponse: 响应对象，db 字段为字节数组 / Response object, 'db' field is a list of bytes.
+            CommonResponse: 响应对象，``db`` 为字节数组；无数据时为空数组 /
+            Response object; ``db`` is a byte list, empty on read failure.
         """
-        if length > 128:
-            raise CodroidError("单次读取长度不能超过 128 字节")
-        if timeout > 3000:
-            timeout = 3000
-            
-        db = {
-            "length": length,
-            "timeout": timeout
-        }
-        return self._send_command("EC2RS485/read", db)
+        if length <= 0:
+            raise CodroidError("读取长度必须大于 0")
+        if length > 250:
+            raise CodroidError("单次读取长度不能超过 250 字节")
+        return self._send_command("RS485Flange/read", {"length": int(length)})
 
     def Rs485Write(self, data: Union[List[int], bytes]) -> CommonResponse:
         """
-        5.4 发送 485 数据 / Write RS485 data.
+        5.4 发送 485 数据 / Write RS485 data（协议 ``RS485Flange/write``）。
 
         Args:
-            data (Union[List[int], bytes]): 要发送的数据 / Data to send.
+            data (Union[List[int], bytes]): 要发送的数据，每个元素为 0~255 的字节值 /
+                Data to send; each element must be a byte value 0~255.
 
         Returns:
             CommonResponse: 响应对象 / Response object.
@@ -531,12 +562,15 @@ class CodroidSession:
         if isinstance(data, bytes):
             send_data = list(data)
         else:
-            send_data = data
+            send_data = list(data)
 
-        if len(send_data) > 127:
-            raise CodroidError("单次发送数据长度不能超过 127 字节 / Write length cannot exceed 127 bytes")
-            
-        return self._send_command("EC2RS485/write", send_data)
+        for index, value in enumerate(send_data):
+            if not isinstance(value, int) or not (0 <= value <= 255):
+                raise CodroidError(
+                    f"第 {index} 个发送值不是合法字节: {value!r}（要求 0~255 整数）"
+                )
+
+        return self._send_command("RS485Flange/write", send_data)
 
     # --- 10. 机器人计算接口 / Robot Calculation ---
 
@@ -663,21 +697,26 @@ class CodroidSession:
         resp = self._send_command("Robot/cpostocpos", db)
         return resp.db
 
-    def CposToCposPose(
+    def CalculateRelativeJointPose(
         self,
-        cp: CartesianPoint,
-        coor1: Sequence[float],
-        tool1: Sequence[float],
-        coor2: Sequence[float],
-        tool2: Sequence[float],
-    ) -> CartesianPoint:
+        jp: Sequence[float],
+        offset: Sequence[float],
+    ) -> CommonResponse:
         """
-        10.4 坐标系转换（返回 CartesianPoint）/ Coordinate system transformation (returns CartesianPoint)。
+        10.5 关节偏移计算 / Calculate relative joint pose（指令手册 3.4.15 ``jointRel``）。
 
-        将 TCP 位姿从坐标系1+工具1 转换到坐标系2+工具2。
+        Args:
+            jp (Sequence[float]): 6个关节角 [j1...j6], 单位: deg / 6 joint angles in deg.
+            offset (Sequence[float]): 关节偏移量 [d1...d6], 单位: deg / Joint offsets in deg.
+
+        Returns:
+            CommonResponse: 响应对象 / Response object.
         """
-        pose = self.CposToCpos(cp.cp, coor1, tool1, coor2, tool2)
-        return CartesianPoint.MmDeg(pose)
+        db = {
+            "jp": jp,
+            "offset": offset,
+        }
+        return self._send_command("Robot/calculateRelativeJointPose", db)
 
     # --- 11. 机器人运动控制接口 / Robot Motion Control ---
 
@@ -707,20 +746,32 @@ class CodroidSession:
             "coorType": int(coor_type),
             "coorId": coor_id
         }
-        return self._send_command("Robot/jog", db)
+        with self._motion_op_lock:
+            # 暂停中的旧运动或进行中的点动必须先清理，否则新点动会跳变。
+            self._prepare_new_motion("Robot/jog")
+            # 点动报错不视为「暂停中的运动」：点动没有暂停轨迹需要清理，
+            # 误标暂停反而会在下一次运动前补发 Robot/stop 引起跳变。
+            response = self._send_command("Robot/jog", db)
+            self._motion_guard.mark_jog_started()
+            return response
 
     def StopJog(self) -> CommonResponse:
         """
         11.2 停止点动 / Stop robot jogging.
         """
-        return self._send_command("Robot/stopJog", "")
+        with self._motion_op_lock:
+            response = self._send_command("Robot/stopJog", "")
+            self._motion_guard.mark_jog_stopped()
+            return response
 
     def JogHeartbeat(self) -> CommonResponse:
         """
         11.3 点动心跳 / Jog heartbeat.
         需在点动期间每隔 0.5s 发送一次。
         """
-        return self._send_command("Robot/jogHeartbeat", "")
+        response = self._send_command("Robot/jogHeartbeat", "")
+        self._motion_guard.mark_jog_heartbeat()
+        return response
 
     def MoveTo(
         self,
@@ -736,7 +787,25 @@ class CodroidSession:
         db: Dict[str, Any] = {"type": int(move_type)}
         if target is not None:
             db["target"] = target.to_dict()
-        return self._send_command("Robot/moveTo", db)
+
+        is_stop = int(move_type) == int(MoveToType.STOP)
+        with self._motion_op_lock:
+            if not is_stop:
+                # 暂停中的旧运动必须先 stop 清理，否则 moveTo 会从旧轨迹跳变。
+                self._prepare_new_motion("Robot/moveTo")
+            try:
+                response = self._send_command("Robot/moveTo", db)
+            except (CodroidNetworkError, CodroidTimeoutError):
+                raise
+            except CodroidError:
+                if not is_stop:
+                    self._motion_guard.mark_motion_command_failed()
+                raise
+            if is_stop:
+                self._motion_guard.mark_motion_stopped(MotionGuard.SOURCE_MOVE_TO)
+            else:
+                self._motion_guard.mark_motion_sent(MotionGuard.SOURCE_MOVE_TO)
+            return response
 
     def MoveToHeartbeat(self) -> CommonResponse:
         """11.5 moveTo 心跳（C# ``MoveToHeartbeat``）。"""
@@ -751,7 +820,10 @@ class CodroidSession:
         Returns:
             CommonResponse: 响应对象 / Response object.
         """
-        return self._send_command("Robot/moveTo", {"type": MoveToType.STOP})
+        with self._motion_op_lock:
+            response = self._send_command("Robot/moveTo", {"type": MoveToType.STOP})
+            self._motion_guard.mark_motion_stopped(MotionGuard.SOURCE_MOVE_TO)
+            return response
 
     def SetManualMoveRate(self, rate: int) -> CommonResponse:
         """
@@ -775,9 +847,148 @@ class CodroidSession:
             raise CodroidError("倍率范围必须在 1~100 之间 / The magnification range must be between 1 and 100")
         return self._send_command("Robot/setAutoMoveRate", rate)
 
+    def _external_axis_count(self) -> int:
+        """CRI 中当前逻辑外部轴数量；未收到 CRI 时返回 0。"""
+        cache = self.cri_cache
+        return len(cache.extra_axis_pos) if cache is not None else 0
+
+    def _validate_move_external_axes(self, commands: List[Dict[str, Any]]) -> None:
+        """拦截缺失/长度不符的外部轴 ``ep``，避免控制器 PositionerModel 断言崩溃。"""
+        expected = self._external_axis_target_count or self._external_axis_count()
+        if expected <= 0:
+            return
+        for index, command in enumerate(commands):
+            if not isinstance(command, dict):
+                continue
+            motion_type = str(command.get("type", "")).lower()
+            target = command.get("targetPoint") or {}
+            middle = command.get("middlePoint") or {}
+            needs_ep = motion_type in ("movl", "movc", "movcircle") or target.get("cp") is not None
+            if not needs_ep:
+                continue
+            positioner = target.get("positionerAxisPos")
+            linear_guide = target.get("linearGuideAxisPos")
+            if positioner is not None or linear_guide is not None:
+                total = len(positioner or []) + len(linear_guide or [])
+                if total != expected:
+                    raise CodroidError(
+                        f"Robot/move 第 {index + 1} 条（{motion_type}）的 "
+                        f"positionerAxisPos + linearGuideAxisPos 共 {total} 个，"
+                        f"控制器有 {expected} 个逻辑外部轴。"
+                    )
+                continue
+            ep = target.get("ep")
+            if not ep or len(ep) != expected:
+                raise CodroidError(
+                    f"Robot/move 第 {index + 1} 条（{motion_type}）的 targetPoint.ep "
+                    f"缺失或长度不符：收到 {ep}，控制器有 {expected} 个逻辑外部轴。"
+                    "ep 不完整会触发控制器 PositionerModel 断言崩溃，已阻止下发。"
+                )
+            if motion_type in ("movc", "movcircle"):
+                middle_ep = middle.get("ep")
+                if not middle_ep or len(middle_ep) != expected:
+                    raise CodroidError(
+                        f"Robot/move 第 {index + 1} 条（{motion_type}）的 middlePoint.ep "
+                        f"缺失或长度不符：收到 {middle_ep}，控制器有 {expected} 个逻辑外部轴。"
+                        "ep 不完整会触发控制器 PositionerModel 断言崩溃，已阻止下发。"
+                    )
+
     def _send_move_commands(self, commands: List[Dict[str, Any]]) -> CommonResponse:
         """内部：发送 ``Robot/move`` 指令列表。"""
-        return self._send_command("Robot/move", commands)
+        self._validate_move_external_axes(commands)
+        with self._motion_op_lock:
+            # 运动报错后内核只接受 resume / stop：先清掉暂停中的旧运动再下发新运动。
+            self._prepare_new_motion("Robot/move")
+            try:
+                response = self._send_command("Robot/move", commands)
+            except (CodroidNetworkError, CodroidTimeoutError):
+                raise
+            except CodroidError:
+                self._motion_guard.mark_motion_command_failed()
+                raise
+            self._motion_guard.mark_motion_sent(MotionGuard.SOURCE_MOVE)
+            return response
+
+    # --- 运动状态防护 / Motion state guard ---
+
+    def _prepare_new_motion(self, op_name: str) -> None:
+        """
+        新运动下发前的状态清理 / Pre-flight before a new motion command.
+
+        * 当前运动处于暂停状态 → 内部 ``Robot/stop``，等待停稳后再由调用方下发新运动；
+        * 点动仍在进行 → 用 ``Robot/stopJog`` 结束点动（``Robot/stop`` 会破坏后续轨迹）；
+        * 正常空闲 / 运动中 → 不发送任何 stop（多余的 stop 会导致下一次运动跳变）。
+        """
+        guard = self._motion_guard
+
+        if guard.is_paused():
+            if self.debug:
+                print(f"[motion-guard] {op_name}: 检测到暂停中的运动，内部先 stop 清理")
+            self._stop_robot_move_internal(guard.recovery_stop_time_ms)
+            try:
+                self._wait_motion_settled(op_name)
+            except CodroidError:
+                # 未确认停稳：重新标记暂停，下次仍会先 stop，绝不带病下发新运动。
+                guard.mark_paused()
+                raise
+            return
+
+        if guard.is_jog_active():
+            if self.debug:
+                print(f"[motion-guard] {op_name}: 点动进行中，先 stopJog")
+            self.StopJog()
+            self._wait_motion_settled(op_name)
+            return
+
+        if guard.jog_stop_recent():
+            # 点动刚结束（可能还在减速）：等待停稳后再下发，不要补发 Robot/stop。
+            self._wait_motion_settled(op_name)
+
+    def _wait_motion_settled(self, op_name: str, timeout: float = 2.0) -> None:
+        """
+        stop 之后等待 CRI 确认机器人停稳 / Wait until CRI reports not moving.
+
+        没有可用的 CRI 数据时，退化为依赖 ``StopRobotMove`` 的阻塞时长。
+        若超时仍在运动，则拒绝继续下发新运动，避免指令跳变。
+        """
+        guard = self._motion_guard
+        if not guard.cri_is_fresh():
+            return
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not guard.cri_is_fresh():
+                # CRI 中断，无法继续确认；交给控制器侧的 stop 阻塞时长兜底。
+                return
+            snapshot = self.cri_cache
+            if snapshot is not None and not snapshot.status.is_moving:
+                return
+            time.sleep(0.02)
+
+        raise CodroidError(
+            f"{op_name}: 停止后机器人仍处于运动状态，已阻止下发新的运动指令（避免指令跳变）。"
+        )
+
+    @staticmethod
+    def _motion_noop_response(ty: str) -> CommonResponse:
+        """本地吞掉指令时返回的成功响应 / Synthetic success for a swallowed command."""
+        return CommonResponse(id=0, ty=ty, db=None, err=None)
+
+    def _stop_robot_move_internal(self, time_ms: int) -> CommonResponse:
+        """
+        内部停止运动（不经过 ``StopRobotMove`` 的吞掉逻辑）。
+
+        控制器收到 stop 并完成减速后才返回；成功即表示暂停轨迹已清理。
+        """
+        start = time.monotonic()
+        response = self._send_command("Robot/stop", {"time": int(time_ms)})
+        # 总阻塞 time + 255ms（含请求应答耗时）
+        remaining = (int(time_ms) + 255) / 1000.0 - (time.monotonic() - start)
+        if remaining > 0:
+            time.sleep(remaining)
+        self._motion_guard.mark_motion_stopped()
+        self._motion_guard.clear_paused()
+        return response
 
     def _motion_instruction_item(
         self,
@@ -893,8 +1104,8 @@ class CodroidSession:
 
     def MovC(
         self,
-        middle: CartesianPoint,
-        target: CartesianPoint,
+        middle: Union[CartesianPoint, MovePoint],
+        target: Union[CartesianPoint, MovePoint],
         speed: float,
         acceleration: float,
         blend: Optional[float] = None,
@@ -902,7 +1113,7 @@ class CodroidSession:
         coor: Optional[Sequence[float]] = None,
         tool: Optional[Sequence[float]] = None,
     ) -> CommonResponse:
-        """圆弧运动 movC（中间点与目标均为 TCP）。"""
+        """圆弧运动 movC（中间点与目标均为 TCP；可传带 ep 的 MovePoint）。"""
         inst = MoveInstruction.MovC(
             middle,
             target,
@@ -917,8 +1128,8 @@ class CodroidSession:
 
     def MovCircle(
         self,
-        middle: CartesianPoint,
-        target: CartesianPoint,
+        middle: Union[CartesianPoint, MovePoint],
+        target: Union[CartesianPoint, MovePoint],
         circle_num: int,
         speed: float,
         acceleration: float,
@@ -927,7 +1138,7 @@ class CodroidSession:
         coor: Optional[Sequence[float]] = None,
         tool: Optional[Sequence[float]] = None,
     ) -> CommonResponse:
-        """整圆运动 movCircle。"""
+        """整圆运动 movCircle（可传带 ep 的 MovePoint）。"""
         inst = MoveInstruction.MovCircle(
             middle,
             target,
@@ -944,16 +1155,76 @@ class CodroidSession:
     # --- 11.9 - 11.11 运动控制 ---
 
     def PauseRobotMotion(self) -> CommonResponse:
-        """11.9 暂停运动 / Pause robot motion（C# ``PauseRobotMotion``）。"""
-        return self._send_command("Robot/pause", "")
+        """
+        11.9 暂停运动 / Pause robot motion（C# ``PauseRobotMotion``）。
+
+        暂停后内核只接受 resume / stop；下一次运动指令会由 SDK 自动先 stop 清理。
+        """
+        with self._motion_op_lock:
+            response = self._send_command("Robot/pause", "")
+            self._motion_guard.mark_paused()
+            return response
 
     def ResumeRobotMotion(self) -> CommonResponse:
         """11.10 恢复运动 / Resume robot motion（C# ``ResumeRobotMotion``）。"""
-        return self._send_command("Robot/resume", "")
+        with self._motion_op_lock:
+            response = self._send_command("Robot/resume", "")
+            self._motion_guard.mark_resumed()
+            return response
 
-    def StopRobotMove(self) -> CommonResponse:
-        """11.11 停止运动 / Stop robot move（C# ``StopRobotMove``）。"""
-        return self._send_command("Robot/stopMove", "")
+    def StopRobotMove(self, time_ms: int = 0, force: bool = False) -> CommonResponse:
+        """
+        11.11 停止运动 / Stop robot move（C# ``StopRobotMove``）。
+
+        仅在「确有运动需要停止」时下发 ``Robot/stop``：
+
+        * 当前运动处于暂停状态 → 下发 stop 清理暂停轨迹（恢复用）；
+        * 点动进行中 → 自动映射为 ``StopJog``（``Robot/stop`` 会破坏后续运动轨迹）；
+        * 运动刚下发（启动宽限期内）或 CRI 确认 ``InMotion`` → 保持原有停止能力；
+        * 其余情况（空闲 / 无 CRI 可确认 / 点动刚结束）→ **本地吞掉**，不下发控制器。
+
+        静默丢弃空闲状态下的 stop 是为了避免客户在每次 mov 前调用 stop 时，
+        控制器收到多余 ``Robot/stop`` 而导致下一次指令跳变（点动 → stop → 运动）。
+        确需强制下发（例如紧急停止正在执行的运动）时传 ``force=True``。
+
+        Args:
+            time_ms: 停止 / 减速时间 (ms)，以 ``db.time`` 下发。
+            force: True 时跳过本地吞掉逻辑，始终下发 ``Robot/stop``。
+
+        Returns:
+            CommonResponse: 响应对象；本地吞掉时返回构造的成功响应。
+        """
+        guard = self._motion_guard
+
+        with self._motion_op_lock:
+            if force or guard.is_paused():
+                return self._stop_robot_move_internal(time_ms)
+
+            if guard.is_jog_active():
+                # 点动必须用 stopJog 结束；Robot/stop 会让后续运动从旧轨迹跳变。
+                try:
+                    return self.StopJog()
+                except (CodroidNetworkError, CodroidTimeoutError):
+                    raise
+                except CodroidError as exc:
+                    # 点动可能已被控制器自动结束；stop 语义上按成功处理。
+                    if self.debug:
+                        print(f"[motion-guard] StopRobotMove -> StopJog 失败，按已停止处理: {exc}")
+                    self._motion_guard.mark_jog_stopped()
+                    return self._motion_noop_response("Robot/stopJog")
+
+            if guard.jog_stop_recent():
+                # 点动刚结束：此时的 Robot/stop 会破坏后续轨迹（点动→stop→运动 跳变）。
+                if self.debug:
+                    print("[motion-guard] 点动刚结束，StopRobotMove 已本地吞掉（不下发控制器）")
+                return self._motion_noop_response("Robot/stop")
+
+            if guard.is_motion_active():
+                return self._stop_robot_move_internal(time_ms)
+
+            if self.debug:
+                print("[motion-guard] 无暂停/执行中的运动，StopRobotMove 已本地吞掉（不下发控制器）")
+            return self._motion_noop_response("Robot/stop")
 
     # --- 11b. 阻塞式运动接口 / Synchronous (Blocking) Motion ---
 
@@ -1071,6 +1342,10 @@ class CodroidSession:
                 motion_started = True
 
             if snapshot.status.collision_stop or snapshot.status.is_emergency_stop or snapshot.status.has_alarm:
+                if snapshot.status.collision_stop or snapshot.status.has_alarm:
+                    # 运动因碰撞 / 报警中断时内核可能处于暂停状态，
+                    # 下一次运动前必须先 stop 清理，否则会从旧轨迹跳变。
+                    self._motion_guard.mark_paused()
                 raise CodroidError(
                     f"{op_name} failed: abnormal state detected "
                     f"(CollisionStopped={snapshot.status.collision_stop}, "
@@ -1093,6 +1368,7 @@ class CodroidSession:
             if had_motion and still:
                 settled += 1
                 if settled >= options.settled_samples:
+                    self._motion_guard.mark_motion_stopped()
                     return
             else:
                 settled = 0
@@ -1130,7 +1406,7 @@ class CodroidSession:
 
     def MovJSync(
         self,
-        target: Union[JointPoint, CartesianPoint],
+        target: Union[JointPoint, CartesianPoint, MovePoint],
         speed: float, acceleration: float,
         wait: Optional[MotionWaitOptions] = None,
         blend: Optional[float] = None,
@@ -1262,7 +1538,11 @@ class CodroidSession:
         Returns:
             CommonResponse: 响应对象 / Response object.
         """
-        return self._send_command("Robot/switchOn", "")
+        with self._motion_op_lock:
+            response = self._send_command("Robot/switchOn", "")
+            # 上下使能会清空控制器运动内核，本地暂停/运动状态一并复位。
+            self._motion_guard.reset()
+            return response
 
     def SwitchOff(self) -> CommonResponse:
         """
@@ -1271,7 +1551,10 @@ class CodroidSession:
         Returns:
             CommonResponse: 响应对象 / Response object.
         """
-        return self._send_command("Robot/switchOff", "")
+        with self._motion_op_lock:
+            response = self._send_command("Robot/switchOff", "")
+            self._motion_guard.reset()
+            return response
 
     def ToManual(self) -> CommonResponse:
         """
@@ -1305,9 +1588,24 @@ class CodroidSession:
         """
         return self._send_command("Robot/toRemote", "")
 
+    def _reconnect(self) -> None:
+        """连接被控制器重置后重连 / Reconnect after the controller resets TCP."""
+        try:
+            self._net.close()
+        except Exception:
+            pass
+        # 等待旧接收线程退出（CodroidClient/TransportClient 场景），避免重连后无人收包
+        time.sleep(0.05)
+        self.Connect()
+
     def EnterRemoteModeViaAuto(self) -> CommonResponse:
         """12.5 C# ``EnterRemoteModeViaAuto``：先 ``ToAuto`` 再 ``ToRemote``。"""
-        self.ToAuto()
+        try:
+            self.ToAuto()
+        except (ConnectionResetError, OSError):
+            # 控制器切换模式时会重置规划器并可能断开 TCP 连接：
+            # 重连后继续，ToRemote 依然有效
+            self._reconnect()
         return self.ToRemote()
 
     def ToSimulation(self) -> CommonResponse:
@@ -1652,14 +1950,37 @@ class CodroidSession:
         return self.SwitchOn()
 
     # --- 19. 机器人设置相关接口 / Robot Settings ---
+    
+    @staticmethod
+    def _frame_to_mapping(frame: Any, label: str = "frame") -> Dict[str, Any]:
+        """将 RobotFrame / dict 转为可下发的 dict。"""
+        if isinstance(frame, Mapping):
+            return dict(frame)
+        to_dict = getattr(frame, "to_dict", None)
+        if callable(to_dict):
+            return cast(Dict[str, Any], to_dict())
+        raise CodroidError(
+            f"{label} 须为 dict 或 RobotFrame，收到 {type(frame).__name__}"
+        )
 
-    def _send_save_robot_parameter(self, db: Dict[str, Any]) -> CommonResponse:
-        return self._send_command("Robot/SaveRobotParameter", db)
+    @classmethod
+    def _normalize_frame_table(
+        cls, frames: Sequence[Any], label: str, expected: int = 16
+    ) -> List[Dict[str, Any]]:
+        """规整 16 项工具 / 坐标系列表并校验 id 覆盖 0~15。"""
+        table = [cls._frame_to_mapping(frame, label) for frame in frames]
+        if len(table) != expected:
+            raise CodroidError(
+                f"{label} 须为 {expected} 项，收到 {len(table)} 项。"
+            )
+        ids = sorted(int(item.get("id", -1)) for item in table)
+        if ids != list(range(expected)):
+            raise CodroidError(f"{label} 的 id 须完整覆盖 0~{expected - 1}。")
+        return table
 
     def SetCollisionSensitivity(self, sensitivity: int) -> CommonResponse:
         """
         19.1 设置碰撞检测灵敏度（``Robot/setCollisionSensitivity``，db 为 0~100 整数）。
-        仅固件 2.3.2.10+ 可用。
         """
         from .robot_settings import validate_collision_sensitivity
 
@@ -1667,307 +1988,573 @@ class CodroidSession:
         return self._send_command("Robot/setCollisionSensitivity", sensitivity)
 
     def SetPayload(self, payload_id: int) -> CommonResponse:
-        """
-        设置当前负载编号（``Robot/setPayload``，与 19.5 负载表不同）。
-        仅固件 2.3.2.10+ 可用。
-        """
+        """19.2 设置负载编号（``Robot/setPayload``，db 为 0~15 整数）。"""
         from .robot_settings import validate_default_slot_id
 
         validate_default_slot_id(payload_id, "payload_id")
-        return self._send_command("Robot/setPayload", payload_id)
+        return self._send_command("Robot/setPayload", int(payload_id))
 
-    def GetRobotParameters(self):
+    def GetTools(self) -> CommonResponse:
         """
-        19.7 获取设置界面参数（``Robot/GetRobotParameter``）。
-        返回 ``RobotParameters`` 快照。
+        19.3 获取工具列表（``Robot/getTools``）。
+
+        返回 ``db.defaultToolId`` 与 ``db.Tool``（16 项，含名称、TCP、偏置）。
         """
-        from .robot_settings import RobotParameters
+        return self._send_command("Robot/getTools")
 
-        response = self._send_command("Robot/GetRobotParameter", "")
-        return RobotParameters.from_db(response.db)
-
-    def SetDefaultPayloadId(self, payload_id: int) -> CommonResponse:
-        """19.2 仅设置默认负载编号（``Robot/SaveRobotParameter``）。"""
-        from .robot_settings import (
-            build_default_payload_id_db,
-            validate_default_slot_id,
-        )
-
-        validate_default_slot_id(payload_id, "payload_id")
-        return self._send_save_robot_parameter(build_default_payload_id_db(payload_id))
-
-    def SetDefaultToolId(self, tool_id: int) -> CommonResponse:
-        """19.3 仅设置默认工具坐标系编号。"""
-        from .robot_settings import build_default_tool_id_db, validate_default_slot_id
-
-        validate_default_slot_id(tool_id, "tool_id")
-        return self._send_save_robot_parameter(build_default_tool_id_db(tool_id))
-
-    def SetDefaultUserCoordinateId(self, coordinate_id: int) -> CommonResponse:
-        """19.6 仅设置默认用户坐标系编号（``defaultCoordinateId``，0~15）。"""
-        from .robot_settings import (
-            build_default_coordinate_id_db,
-            validate_default_slot_id,
-        )
-
-        validate_default_slot_id(coordinate_id, "coordinate_id")
-        return self._send_save_robot_parameter(
-            build_default_coordinate_id_db(coordinate_id)
-        )
-
-    def SaveToolFrames(self, frames) -> CommonResponse:
-        """19.4 下发完整工具坐标系表（16 项，id=0 须全零）。"""
-        from .robot_settings import build_tool_db, validate_tool_frames_for_save
-
-        validate_tool_frames_for_save(frames)
-        return self._send_save_robot_parameter(build_tool_db(frames))
-
-    def SetToolFrame(self, frame_id: int, frame) -> CommonResponse:
-        """
-        19.4 修改单个工具坐标系：先 ``GetRobotParameters``，再合并槽位后保存。
-        ``frame_id`` 仅允许 1~15。
-        """
-        from .robot_settings import (
-            RobotFrame,
-            build_tool_db,
-            merge_tool_frame,
-            validate_frame_id_matches,
-            validate_tool_frames_for_save,
-            validate_writable_frame_id,
-        )
-
-        if isinstance(frame, RobotFrame):
-            robot_frame = frame
-        elif isinstance(frame, dict):
-            robot_frame = RobotFrame.from_mapping(frame)
-        else:
-            raise CodroidError("frame 须为 RobotFrame 或 dict。")
-        validate_writable_frame_id(frame_id)
-        validate_frame_id_matches(frame_id, robot_frame)
-        current = self.GetRobotParameters()
-        merged = merge_tool_frame(current.tool, frame_id, robot_frame)
-        validate_tool_frames_for_save(merged)
-        return self._send_save_robot_parameter(build_tool_db(merged))
-
-    def SavePayloadFrames(self, frames) -> CommonResponse:
-        """19.5 下发完整负载坐标系表。"""
-        from .robot_settings import build_payload_db, validate_payload_frames_for_save
-
-        validate_payload_frames_for_save(frames)
-        return self._send_save_robot_parameter(build_payload_db(frames))
-
-    def SetPayloadFrame(self, frame_id: int, frame) -> CommonResponse:
-        """
-        19.5 修改单个负载坐标系：先读后改再 ``SaveRobotParameter``。
-        ``frame_id`` 仅允许 1~15。
-        """
-        from .robot_settings import (
-            RobotPayloadFrame,
-            build_payload_db,
-            merge_payload_frame,
-            validate_payload_frame_id_matches,
-            validate_payload_frames_for_save,
-            validate_writable_frame_id,
-        )
-
-        if isinstance(frame, RobotPayloadFrame):
-            payload_frame = frame
-        elif isinstance(frame, dict):
-            payload_frame = RobotPayloadFrame.from_mapping(frame)
-        else:
-            raise CodroidError("frame 须为 RobotPayloadFrame 或 dict。")
-        validate_writable_frame_id(frame_id)
-        validate_payload_frame_id_matches(frame_id, payload_frame)
-        current = self.GetRobotParameters()
-        merged = merge_payload_frame(current.payload, frame_id, payload_frame)
-        validate_payload_frames_for_save(merged)
-        return self._send_save_robot_parameter(build_payload_db(merged))
-
-    def SaveUserCoordinateFrames(self, frames) -> CommonResponse:
-        """19.6 下发完整用户坐标系表。"""
-        from .robot_settings import build_coordinate_db, validate_tool_frames_for_save
-
-        validate_tool_frames_for_save(frames)
-        return self._send_save_robot_parameter(build_coordinate_db(frames))
-
-    def SetUserCoordinateFrame(self, frame_id: int, frame) -> CommonResponse:
-        """
-        19.6 修改单个用户坐标系：先读后改。
-        ``frame_id`` 仅允许 1~15。
-        """
-        from .robot_settings import (
-            RobotFrame,
-            build_coordinate_db,
-            merge_coordinate_frame,
-            validate_frame_id_matches,
-            validate_tool_frames_for_save,
-            validate_writable_frame_id,
-        )
-
-        if isinstance(frame, RobotFrame):
-            coord_frame = frame
-        elif isinstance(frame, dict):
-            coord_frame = RobotFrame.from_mapping(frame)
-        else:
-            raise CodroidError("frame 须为 RobotFrame 或 dict。")
-        validate_writable_frame_id(frame_id)
-        validate_frame_id_matches(frame_id, coord_frame)
-        current = self.GetRobotParameters()
-        merged = merge_coordinate_frame(current.coordinate, frame_id, coord_frame)
-        validate_tool_frames_for_save(merged)
-        return self._send_save_robot_parameter(build_coordinate_db(merged))
-
-    # --- 20. 力控接口 / Force Control ---
-
-    def FTSensorDriftCalibration(self, timeout_ms: int = 5000) -> CommonResponse:
-        """
-        六维力传感器零力校准/去皮（阻塞，约 2500ms）。
-
-        建议在每次进入力控前执行，以保证外力计算准确。
-
-        Args:
-            timeout_ms: 超时时间 (ms)，默认 3000。超时抛出 CodroidTimeoutError。
-
-        Returns:
-            CommonResponse: 响应对象。
-
-        Raises:
-            CodroidTimeoutError: 超时未响应。
-        """
-        import socket as _socket
-
-        old_timeout = None
-        sock = getattr(self._net, '_sock', None)
-        if sock is not None:
-            old_timeout = sock.gettimeout()
-            sock.settimeout(timeout_ms / 1000.0)
-
-        try:
-            return self._send_command("Robot/FTSensorDriftCalibration", "")
-        except _socket.timeout:
-            raise CodroidTimeoutError(
-                f"FTSensorDriftCalibration 超时 ({timeout_ms}ms)，请检查传感器连接。"
-            )
-        finally:
-            if sock is not None and old_timeout is not None:
-                try:
-                    sock.settimeout(old_timeout)
-                except Exception:
-                    pass
-
-    def InitForceControl(
-        self,
-        frame: int,
-        axis_mode: List[int],
-        compliance: Optional[Dict[str, Any]] = None,
-        constant_force: Optional[Dict[str, Any]] = None,
-        user_frame_rpy: Optional[List[float]] = None,
-        desired_wrench: Optional[List[float]] = None,
-        force_limit: Optional[Dict[str, Any]] = None,
+    def SetTools(
+        self, default_tool_id: int, tools: Sequence[Any]
     ) -> CommonResponse:
         """
-        进入力控前一次性配参（导纳算法/坐标系/S矩阵/原语/M·D·K，无斜坡）。
+        19.4 设置工具列表（``Robot/setTools``）。
+
+        Args:
+            default_tool_id: 默认工具 id（0~15），同时切换为当前工具。
+            tools: 16 项工具表，元素为 dict 或 ``RobotFrame``。
+
+        Returns:
+            CommonResponse: ``db`` 为 bool。
+        """
+        from .robot_settings import validate_default_slot_id
+
+        validate_default_slot_id(default_tool_id, "default_tool_id")
+        table = self._normalize_frame_table(tools, "tools")
+        return self._send_command(
+            "Robot/setTools",
+            {"defaultToolId": int(default_tool_id), "Tool": table},
+        )
+
+    def SetDefaultTool(self, tool_id: int) -> CommonResponse:
+        """
+        19.5 设置默认工具（``Robot/setDefaultTool``）。
+
+        同时切换为当前工具并写入配置文件。
+        """
+        from .robot_settings import validate_default_slot_id
+
+        validate_default_slot_id(tool_id, "tool_id")
+        return self._send_command("Robot/setDefaultTool", int(tool_id))
+
+    def GetCurrentTool(self) -> CommonResponse:
+        """
+        19.6 获取当前工具（``Robot/getCurrentToolAsJsonString``）。
+
+        返回运行时当前工具的实际 TCP（含偏置叠加后的值）。
+        """
+        return self._send_command("Robot/getCurrentToolAsJsonString")
+
+    def GetCoordinates(self) -> CommonResponse:
+        """
+        19.7 获取坐标系列表（``Robot/getCoordinates``）。
+
+        返回 ``db.defaultCoordinateId`` 与 ``db.Coordinate``（16 项）。
+        """
+        return self._send_command("Robot/getCoordinates")
+
+    def SetCoordinates(
+        self, default_coordinate_id: int, coordinates: Sequence[Any]
+    ) -> CommonResponse:
+        """
+        19.8 设置坐标系列表（``Robot/setCoordinates``）。
+
+        Args:
+            default_coordinate_id: 默认用户坐标系 id（0~15），同时切换为当前坐标系。
+            coordinates: 16 项坐标系列表，元素为 dict 或 ``RobotFrame``。
+
+        Returns:
+            CommonResponse: ``db`` 为 bool。
+        """
+        from .robot_settings import validate_default_slot_id
+
+        validate_default_slot_id(default_coordinate_id, "default_coordinate_id")
+        table = self._normalize_frame_table(coordinates, "coordinates")
+        return self._send_command(
+            "Robot/setCoordinates",
+            {"defaultCoordinateId": int(default_coordinate_id), "Coordinate": table},
+        )
+
+    def SetDefaultCoordinate(self, coordinate_id: int) -> CommonResponse:
+        """
+        19.9 设置默认坐标系（``Robot/setDefaultCoordinate``）。
+
+        同时切换为当前坐标系并写入配置文件。
+        """
+        from .robot_settings import validate_default_slot_id
+
+        validate_default_slot_id(coordinate_id, "coordinate_id")
+        return self._send_command("Robot/setDefaultCoordinate", int(coordinate_id))
+
+    def SetCurrentCoordinateId(self, coordinate_id: int) -> CommonResponse:
+        """
+        19.10 设置当前坐标系（``Robot/SetCurrentCoordinateId``）。
+
+        仅切换运行时当前用户坐标系，不修改默认项，不写入配置文件。
+        """
+        from .robot_settings import validate_default_slot_id
+
+        validate_default_slot_id(coordinate_id, "coordinate_id")
+        return self._send_command("Robot/SetCurrentCoordinateId", int(coordinate_id))
+
+    def GetFlangePosition(self) -> CommonResponse:
+        """19.11 获取法兰位姿（``Robot/GetFlangePosition``，空工具、世界坐标系）。"""
+        return self._send_command("Robot/GetFlangePosition")
+
+    def ToolCalibrationFourPoint(
+        self, flange_poses: Sequence[Any]
+    ) -> CommonResponse:
+        """
+        19.12 工具四点标定（``Robot/ToolCalibrationFourPoint``）。
+
+        用 4 个不同姿态下同一尖点对应的法兰位姿计算工具 TCP 位置；
+        仅返回计算结果，不写入工具表（写入需再调用 ``SetTools``）。
+        """
+        poses = [self._frame_to_mapping(p, "flange_pose") for p in flange_poses]
+        if len(poses) != 4:
+            raise CodroidError(f"flange_poses 须为 4 项，收到 {len(poses)} 项。")
+        for pose in poses:
+            pose.pop("id", None)
+        return self._send_command("Robot/ToolCalibrationFourPoint", poses)
+
+    def ToolCalibrationOnePoint(self, flange_pose: Any) -> CommonResponse:
+        """
+        19.13 工具一点姿态标定（``Robot/ToolCalibrationOnePoint``）。
+
+        用 1 个法兰姿态计算工具姿态；仅返回计算结果，不写入工具表。
+        """
+        pose = self._frame_to_mapping(flange_pose, "flange_pose")
+        pose.pop("id", None)
+        return self._send_command("Robot/ToolCalibrationOnePoint", [pose])
+
+    def CoordinateCalibration(self, points: Sequence[Any]) -> CommonResponse:
+        """
+        19.14 用户坐标系三点标定（``Robot/CoordinateCalibration``）。
+
+        ``points`` 依次为原点、X 向点、XY 平面点；
+        仅返回计算结果，不写入坐标表（写入需再调用 ``SetCoordinates``）。
+        """
+        table = [self._frame_to_mapping(p, "point") for p in points]
+        if len(table) != 3:
+            raise CodroidError(f"points 须为 3 项，收到 {len(table)} 项。")
+        for point in table:
+            point.pop("id", None)
+        return self._send_command("Robot/CoordinateCalibration", table)
+
+    # --- 20. 力控接口 ---
+
+    def ForceCtrlZeroCalibration(self, calibration_time_ms: int = 1000) -> CommonResponse:
+        """
+        力控零力校准
+
+        Args:
+            calibration_time_ms: 校准时长 (ms)，默认 1000。
+
+        Returns:
+            CommonResponse: db 含 extWrenchAfterTare（校准后世界系外力，应接近 0）。
+
+        Raises:
+            CodroidError: 无传感器 (16100) / 未静止 (16101) / 时长非法 (16103) 等。
+        """
+        db: Dict[str, Any] = {"calibrationTimeMs": int(calibration_time_ms)}
+        return self._send_action_command(
+            "forceCtrlZeroCalibration",
+            db,
+            timeout=calibration_time_ms / 1000.0 + 5.0,
+        )
+
+    def InitForceCtrl(
+        self,
+        frame: int,
+        user_frame_rpy: Optional[List[float]] = None,
+        damping: Optional[List[float]] = None,
+    ) -> CommonResponse:
+        """
+        初始化力控会话（清空已配表，state 仍为 0）。
 
         Args:
             frame: 力控坐标系 (ForceFrame): 0=TCP, 1=用户系, 2=世界系。
-            axis_mode: 选择矩阵 S，逐轴 (ForceAxisMode): 0=位控, 1=力控, 2=柔顺。
-            compliance: 柔顺原语配置 (可选)。
-            constant_force: 恒力原语配置 (可选)。
-            user_frame_rpy: 用户系姿态 [rx,ry,rz] (deg)，frame=1 时生效 (可选)。
-            desired_wrench: 期望力简写 [Fx,Fy,Fz,Mx,My,Mz] (N/N·m)，仅当未给 constantForce 时生效 (可选)。
-            force_limit: 工艺级力限幅 (可选): {"wrenchLimit": float[6]}。
+            user_frame_rpy: 用户系姿态 [rx,ry,rz] (deg)，frame=用户系时有效 。
+            damping: 阻尼 [Dx..Drz] (N·s/m, N·m·s/rad)，默认 [250,250,250,7.5,7.5,7.5] 。
 
         Returns:
             CommonResponse: 响应对象。
         """
-        if len(axis_mode) != 6:
-            raise CodroidError("axis_mode 必须为 6 元素列表 / axis_mode must be a 6-element list.")
-        db: Dict[str, Any] = {
-            "algo": 1,  # 固定导纳算法 (Admittance)
-            "frame": int(frame),
-            "axisMode": [int(x) for x in axis_mode],
-        }
-        if compliance is not None:
-            db["compliance"] = compliance
-        if constant_force is not None:
-            db["constantForce"] = constant_force
-        if user_frame_rpy is not None:
+        db: Dict[str, Any] = {"frame": int(frame)}
+        if user_frame_rpy is not None and int(frame) == ForceFrame.USER:
             db["userFrameRpy"] = user_frame_rpy
-        if desired_wrench is not None:
-            db["desiredWrench"] = desired_wrench
-        if force_limit is not None:
-            db["forceLimit"] = force_limit
-        return self._send_command("Robot/initForceControl", db)
+        if damping is not None:
+            db["damping"] = damping
+        return self._send_action_command("initForceCtrl", db)
 
-    def StartForceControl(self) -> CommonResponse:
-        """
-        触发进入力控（参数须已由 InitForceControl 配好）。
+    def StopForceCtrl(self, smooth_time_ms: int = -1) -> CommonResponse:
+            """
+            平滑退出力控
+    
+            Args:
+                smooth_time_ms: 卸压斜坡时长 (ms)，-1=默认 300ms，0=立即。
+    
+            Returns:
+                CommonResponse: 响应对象。
+            """
+            return self._send_action_command("stopForceCtrl", {"smoothTimeMs": int(smooth_time_ms)})
 
-        Returns:
-            CommonResponse: 响应对象。
-        """
-        return self._send_command("Robot/startForceControl", "")
-
-    def StopForceControl(self, smooth_time_ms: int = 500) -> CommonResponse:
-        """
-        平滑退出力控。
-
-        Args:
-            smooth_time_ms: 平滑退出斜坡时长 (ms)，默认 500。
-
-        Returns:
-            CommonResponse: 响应对象。
-        """
-        return self._send_command("Robot/stopForceControl", {"smoothTimeMs": int(smooth_time_ms)})
-
-    def TuneForceParams(
+    def InitCompliance(
         self,
+        axis_mode: List[int],
         stiffness: Optional[List[float]] = None,
-        damping: Optional[List[float]] = None,
-        mass: Optional[List[float]] = None,
-        desired_force: Optional[List[float]] = None,
-        kp: Optional[List[float]] = None,
-        kd: Optional[List[float]] = None,
     ) -> CommonResponse:
         """
-        在线调参（运行中调整 M/D/K、期望力，经算法斜坡平滑生效）。
+        配置柔顺表
 
         Args:
-            stiffness: 刚度 K [Kx..Krz] (N/m, N·m/rad) (可选)。
-            damping: 阻尼 D [Dx..Drz] (N·s/m, N·m·s/rad) (可选)。
-            mass: 质量 M [Mx..Mrz] (kg, kg·m²)，导纳须 >0 (可选)。
-            desired_force: 期望力 [Fx..Trz] (N/N·m)，恒力原语斜坡加载 (可选)。
-            kp: PD 力控 kp 增益 (可选，仅 PD 力控算法)。
-            kd: PD 力控 kd 增益 (可选，仅 PD 力控算法)。
+            axis_mode: 轴模式 [X,Y,Z,Rx,Ry,Rz]，取 0 位置 / 2 柔顺，至少一个非位置。
+            stiffness: 柔顺轴刚度 (N/m, N·m/rad)，默认 [800,800,800,50,50,50] 。
+
+        Returns:
+            CommonResponse: 响应对象。
+        """
+        db: Dict[str, Any] = {"axisMode": axis_mode}
+        if stiffness is not None:
+            db["stiffness"] = stiffness
+        return self._send_action_command("initCompliance", db)
+
+    def InitConstForce(
+        self,
+        axis_mode: List[int],
+        desired_force: List[float],
+        stiffness: Optional[List[float]] = None,
+        modulation_freq_hz: Optional[List[float]] = None,
+        modulation_amplitude: Optional[List[float]] = None,
+    ) -> CommonResponse:
+        """
+        配置恒力表
+
+        Args:
+            axis_mode: 轴模式 [X,Y,Z,Rx,Ry,Rz]，取 0 位置 / 1 力 / 2 柔顺，至少一个非位置。
+            desired_force: 期望力 [Fx..Trz] (N/N·m)，带符号，只在力控轴生效。
+            stiffness: 柔顺轴刚度，默认 [0,0,0,0,0,0] (可选)。
+            modulation_freq_hz / modulation_amplitude: 叠加正弦力的频率 (Hz) 与幅值 (N/N·m) (可选)。
+
+        Returns:
+            CommonResponse: 响应对象。
+        """
+        db: Dict[str, Any] = {"axisMode": axis_mode, "desiredForce": desired_force}
+        if stiffness is not None:
+            db["stiffness"] = stiffness
+        if modulation_freq_hz is not None:
+            db["modulationFreqHz"] = modulation_freq_hz
+        if modulation_amplitude is not None:
+            db["modulationAmplitude"] = modulation_amplitude
+        return self._send_action_command("initConstForce", db)
+
+    def InitContact(
+        self,
+        contact_axis: int,
+        contact_force: float,
+        axis_mode: Optional[List[int]] = None,
+        stiffness: Optional[List[float]] = None,
+        max_travel: Optional[float] = None,
+        timeout_ms: Optional[float] = None,
+        contacted: Optional[Dict[str, Any]] = None,
+    ) -> CommonResponse:
+        """
+        配置接触表
+        Args:
+            contact_axis: 接触轴 0=X / 1=Y / 2=Z。
+            contact_force: 接触力 (N)，带符号。
+            axis_mode / stiffness: 接触阶段轴模式与刚度，缺省由控制器按轴生成。
+            max_travel: 最大接触行程 (mm)，默认 200，须 > 0 。
+            timeout_ms: 最大接触时间 (ms)，默认 20000，0 不限时 。
+            contacted: 接触后参数表 {axisMode, stiffness, desiredForce}。
+
+        Returns:
+            CommonResponse: 响应对象。
+        """
+        db: Dict[str, Any] = {"contactAxis": int(contact_axis), "contactForce": contact_force}
+        for key, value in (("axisMode", axis_mode), ("stiffness", stiffness),
+                           ("maxTravel", max_travel), ("timeoutMs", timeout_ms),
+                           ("contacted", contacted)):
+            if value is not None:
+                db[key] = value
+        return self._send_action_command("initContact", db)
+
+    def InitForceSearch(
+        self,
+        hole_axis: int,
+        press_force: float,
+        axis_mode: Optional[List[int]] = None,
+        stiffness: Optional[List[float]] = None,
+        sink_depth: Optional[float] = None,
+        radial_gap: Optional[float] = None,
+        radial_window_ms: Optional[float] = None,
+        timeout_ms: Optional[float] = None,
+        orient_search_axis: Optional[int] = None,
+        orient_search_amp: Optional[float] = None,
+        orient_search_freq: Optional[float] = None,
+        search_pattern: Optional[Dict[str, Any]] = None,
+        found: Optional[Dict[str, Any]] = None,
+    ) -> CommonResponse:
+        """
+        配置搜孔表
+
+        Args:
+            hole_axis: 孔轴 0=X / 1=Y / 2=Z。
+            press_force: 按压力 (N)，带符号。
+            axis_mode / stiffness: 搜索阶段轴模式与刚度，缺省由控制器按轴生成 。
+            sink_depth: 落孔判定沉入深度 (mm)，默认 3，须 > 0 。
+            radial_gap: 轴孔径向间隙 (mm)，径向位移在 radial_window_ms 内持续小于该值即落孔，
+                默认 0，≤ 0 关闭 (可选)。
+            radial_window_ms: 径向判定窗长 (ms)，默认 1000，须 > 0 且小于 timeout_ms 。
+            timeout_ms: 最大搜索时间 (ms)，默认 15000，须 > 0。
+            orient_search_axis / orient_search_amp / orient_search_freq:
+                姿态搜索轴 (0=Rx/1=Ry/2=Rz)、幅值 (N·m)、频率 (Hz)，默认 2/0/0.5 。
+            search_pattern: 法面力-时间曲线 {type: lissajous/spiral/sine, ...}。
+            found: 落孔后参数表 {axisMode, stiffness, desiredForce} 。
+
+        Returns:
+            CommonResponse: 响应对象。
+        """
+        db: Dict[str, Any] = {"holeAxis": int(hole_axis), "pressForce": press_force}
+        for key, value in (("axisMode", axis_mode), ("stiffness", stiffness),
+                           ("sinkDepth", sink_depth),
+                           ("radialGap", radial_gap), ("radialWindowMs", radial_window_ms),
+                           ("timeoutMs", timeout_ms),
+                           ("orientSearchAxis", orient_search_axis),
+                           ("orientSearchAmp", orient_search_amp),
+                           ("orientSearchFreq", orient_search_freq),
+                           ("searchPattern", search_pattern), ("found", found)):
+            if value is not None:
+                db[key] = value
+        return self._send_action_command("initForceSearch", db)
+
+    def EnableCompliance(self, switch_time_ms: Optional[float] = None) -> CommonResponse:
+        """
+        进入/切换到柔顺模式
+
+        Args:
+            switch_time_ms: 模式切换平滑时间 (ms)，默认 200 (可选)。
 
         Returns:
             CommonResponse: 响应对象。
         """
         db: Dict[str, Any] = {}
-        if stiffness is not None:
-            db["stiffness"] = stiffness
-        if damping is not None:
-            db["damping"] = damping
-        if mass is not None:
-            db["mass"] = mass
-        if desired_force is not None:
-            db["desiredForce"] = desired_force
-        if kp is not None:
-            db["kp"] = kp
-        if kd is not None:
-            db["kd"] = kd
-        return self._send_command("Robot/tuneForceParams", db)
+        if switch_time_ms is not None:
+            db["switchTimeMs"] = switch_time_ms
+        return self._send_action_command("enableCompliance", db)
+
+    def EnableConstForce(self, switch_time_ms: Optional[float] = None) -> CommonResponse:
+        """
+        进入/切换到恒力模式
+
+        Args:
+            switch_time_ms: 模式切换平滑时间 (ms)，默认 200 (可选)。
+
+        Returns:
+            CommonResponse: 响应对象。
+        """
+        db: Dict[str, Any] = {}
+        if switch_time_ms is not None:
+            db["switchTimeMs"] = switch_time_ms
+        return self._send_action_command("enableConstForce", db)
+
+    def EnableContact(self, switch_time_ms: Optional[float] = None) -> CommonResponse:
+        """
+        进入/切换到接触模式
+
+        Args:
+            switch_time_ms: 模式切换平滑时间 (ms)，默认 200 (可选)。
+
+        Returns:
+            CommonResponse: 响应对象。
+        """
+        db: Dict[str, Any] = {}
+        if switch_time_ms is not None:
+            db["switchTimeMs"] = switch_time_ms
+        return self._send_action_command("enableContact", db)
+
+    def EnableForceSearch(self, switch_time_ms: Optional[float] = None) -> CommonResponse:
+        """
+        进入/切换到搜孔模式
+
+        Args:
+            switch_time_ms: 模式切换平滑时间 (ms)，默认 200 (可选)。
+
+        Returns:
+            CommonResponse: 响应对象。
+        """
+        db: Dict[str, Any] = {}
+        if switch_time_ms is not None:
+            db["switchTimeMs"] = switch_time_ms
+        return self._send_action_command("enableForceSearch", db)
+
+    def TuneForceParams(
+        self,
+        stiffness: Optional[List[float]] = None,
+        damping: Optional[List[float]] = None,
+        desired_force: Optional[List[float]] = None,
+        switch_time_ms: Optional[float] = None,
+    ) -> CommonResponse:
+        """
+        运行中调参（仅柔顺/恒力运行中受理；调制参数不可改）。
+
+        Args:
+            stiffness: 刚度 [Kx..Krz] (N/m, N·m/rad) (可选)。
+            damping: 阻尼 [Dx..Drz] (N·s/m, N·m·s/rad) (可选)。
+            desired_force: 期望力 [Fx..Trz] (N/N·m) (可选)。
+            switch_time_ms: 平滑切换时间 (ms)，默认 250 (可选)。
+
+        Returns:
+            CommonResponse: 响应对象。
+        """
+        db: Dict[str, Any] = {}
+        for key, value in (("stiffness", stiffness), ("damping", damping),
+                           ("desiredForce", desired_force), ("switchTimeMs", switch_time_ms)):
+            if value is not None:
+                db[key] = value
+        return self._send_action_command("tuneForceParams", db)
+
+    def SetOverforceProtection(
+        self,
+        enable: Optional[bool] = None,
+        force_threshold: Optional[List[float]] = None,
+        hold_ms: Optional[float] = None,
+    ) -> CommonResponse:
+        """
+        过力保护配置。
+
+        Args:
+            enable: 是否使能 (可选)。
+            force_threshold: 过力阈值 [Fx..Trz] (N/N·m)，默认 [150,150,150,40,40,40] (可选)。
+            hold_ms: 触发保持时间 (ms)，默认 0 (可选)。
+
+        Returns:
+            CommonResponse: 响应对象。
+        """
+        db: Dict[str, Any] = {}
+        for key, value in (("enable", enable), ("forceThreshold", force_threshold),
+                           ("holdMs", hold_ms)):
+            if value is not None:
+                db[key] = value
+        return self._send_action_command("setOverforceProtection", db)
+
+    def SetForceDataHealth(
+        self,
+        enable: Optional[bool] = None,
+        timeout_ms: Optional[float] = None,
+        max_packet_loss_ratio: Optional[float] = None,
+        packet_loss_window: Optional[float] = None,
+        force_saturation: Optional[float] = None,
+        torque_saturation: Optional[float] = None,
+    ) -> CommonResponse:
+        """
+        力数据健康检查配置（部分更新：只改传入字段，任何状态可调）。
+
+        Args:
+            enable: 是否使能 (可选)。
+            timeout_ms: 数据超时 (ms)，默认 100 (可选)。
+            max_packet_loss_ratio: 最大丢包率，默认 0.875 (可选)。
+            packet_loss_window: 丢包统计窗长 (周期数)，默认 1000 (可选)。
+            force_saturation / torque_saturation: 力 / 力矩量程饱和阈值 (N / N·m)，默认 0 不检测 (可选)。
+
+        Returns:
+            CommonResponse: 响应对象。
+        """
+        db: Dict[str, Any] = {}
+        for key, value in (("enable", enable), ("timeoutMs", timeout_ms),
+                           ("maxPacketLossRatio", max_packet_loss_ratio),
+                           ("packetLossWindow", packet_loss_window),
+                           ("forceSaturation", force_saturation),
+                           ("torqueSaturation", torque_saturation)):
+            if value is not None:
+                db[key] = value
+        return self._send_action_command("setForceDataHealth", db)
 
     def GetForceState(self) -> "ForceControlState":
         """
-        查询力控实时状态。
+        查询力控会话状态快照。
 
         Returns:
-            ForceControlState: 力控状态快照。
+            ForceControlState: inited/state/mode/error_flags/axis_mode/wrench_* 等。
         """
-        from .define import ForceControlState
-        resp = self._send_command("Robot/getForceState", "")
+        resp = self._send_action_command("getForceState", {})
         return ForceControlState.from_db(resp.db)
+
+    def GetContactState(self) -> "ContactState":
+        """
+        查询接触子状态
+
+        Returns:
+            ContactState: contact_state / is_contact / contact_axis / travel / contact_pose。
+        """
+        resp = self._send_action_command("getContactState", {}, allow_reject=True)
+        return ContactState.from_db(resp.db)
+
+    def GetForceSearchState(self) -> "ForceSearchState":
+        """
+        查询搜孔子状态
+
+        Returns:
+            ForceSearchState: search_state / is_found / hole_axis / sink_depth / radial_displacement / found_pose。
+        """
+        resp = self._send_action_command("getForceSearchState", {}, allow_reject=True)
+        return ForceSearchState.from_db(resp.db)
+
+    def DoContact(self, timeout_s: float = 60.0, poll_interval_s: float = 0.1) -> int:
+        """
+        阻塞式接触：使能接触模式并轮询到终态（对齐 Lua doContact）。
+
+        Args:
+            timeout_s: 最长等待秒数，默认 60.0。
+            poll_interval_s: 轮询间隔秒数，默认 0.1。
+
+        Returns:
+            int: 接触子状态，0=已接触，-2=扎空（业务失败不抛异常）。
+
+        Raises:
+            CodroidError: 使能被拒或过力保护中断。
+            CodroidTimeoutError: 超时仍未到终态。
+        """
+        self.EnableContact()
+        return self._wait_force_terminal("contact_state", "DoContact", timeout_s, poll_interval_s)
+
+    def DoForceSearch(self, timeout_s: float = 60.0, poll_interval_s: float = 0.1) -> int:
+        """
+        阻塞式搜孔：使能搜孔模式并轮询到终态（对齐 Lua doForceSearch）。
+
+        Args:
+            timeout_s: 最长等待秒数，默认 60.0。
+            poll_interval_s: 轮询间隔秒数，默认 0.1。
+
+        Returns:
+            int: 搜孔子状态，0=已落孔，-2=超时失败。
+
+        Raises:
+            CodroidError: 使能被拒或过力保护中断。
+            CodroidTimeoutError: 超时仍未到终态。
+        """
+        self.EnableForceSearch()
+        return self._wait_force_terminal("search_state", "DoForceSearch", timeout_s, poll_interval_s)
+
+    def _wait_force_terminal(
+        self,
+        field_name: str,
+        op: str,
+        timeout_s: float,
+        poll_interval_s: float,
+    ) -> int:
+        """轮询 getForceState 到子状态终态（0 成功 / -2 失败）。"""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            state = self.GetForceState()
+            value = getattr(state, field_name)
+            if value in (0, -2):
+                return value
+            if state.state == ForceSessionState.ERROR and (state.error_flags & ForceErrorFlags.OVERFORCE):
+                raise CodroidError(
+                    f"{op} 被过力保护中断 / interrupted by overforce: lastError={state.last_error}"
+                )
+            if time.monotonic() >= deadline:
+                raise CodroidTimeoutError(f"{op} 超时 / timed out ({timeout_s:.1f}s): last={field_name}={value}")
+            time.sleep(poll_interval_s)
 
     # 支持 with 语句
     def __enter__(self):

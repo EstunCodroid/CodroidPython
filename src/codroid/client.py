@@ -1,6 +1,6 @@
 import threading
 from collections import defaultdict
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Optional
 
 from .Codroid import CodroidSession
 from .exceptions import CodroidError
@@ -60,6 +60,37 @@ class CodroidClient(CodroidSession):
         if not response.is_success:
             raise CodroidError(f"API Error [{response.ty}]: {response.err}")
 
+        return response
+
+    def _send_action_command(self, action: str, db: Any = None, timeout: Optional[float] = None,
+                             allow_reject: bool = False) -> CommonResponse:
+        """力控 action 指令（异步传输，按 id 配对，避免与接收线程抢包）。"""
+        with self._id_lock:
+            self._id_counter += 1
+            current_id = self._id_counter
+
+        payload: Dict[str, Any] = {
+            "id": current_id,
+            "action": action,
+            "ty": f"Robot/{action}",
+            "db": db if db is not None else {},
+        }
+
+        if self.debug:
+            print(payload)
+
+        raw_res = self._net.send_request(payload, current_id, timeout=timeout or 10.0)
+
+        if self.debug:
+            print(f"[recv]: {raw_res}")
+
+        response = CommonResponse(
+            id=raw_res.get("id", 0),
+            ty=raw_res.get("ty", ""),
+            db=raw_res.get("db"),
+            err=raw_res.get("err"),
+        )
+        self._raise_action_failed(action, response, allow_reject)
         return response
 
     def SubscribePublishTopic(
