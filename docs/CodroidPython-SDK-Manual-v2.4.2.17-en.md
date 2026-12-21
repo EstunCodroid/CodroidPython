@@ -799,7 +799,7 @@ Pause / resume current motion.
 #### StopRobotMove
 
 ```python
-def StopRobotMove(self, time_ms: int = 0, force: bool = False) -> CommonResponse
+def StopRobotMove(self, time_ms: int = 0) -> CommonResponse
 ```
 
 Stop current motion. Since firmware 2.4.2.11 the command is `Robot/stop`
@@ -808,28 +808,14 @@ Stop current motion. Since firmware 2.4.2.11 the command is `Robot/stop`
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `time_ms` | `int` | `0` | Stop/deceleration time in ms, sent as `db.time`; `0` stops immediately |
-| `force` | `bool` | `False` | Skip the local swallow logic and always send `Robot/stop` |
 
 **Blocking behavior:** after sending, the method blocks for `time_ms + 255` ms
 (255 ms covers communication and controller processing), ensuring the robot is fully
 stopped when it returns; the next motion command can be issued immediately.
 
-**Motion-state guard:** `Robot/stop` is only sent when there is motion to stop:
-
-- Current motion is paused (motion error / `PauseRobotMotion` / collision or alarm):
-  stop is sent to clear the paused trajectory;
-- Jog is active: mapped to `StopJog` (`Robot/stop` corrupts later trajectories);
-- Motion just issued (start grace) or CRI confirms `InMotion`: normal stop behavior is preserved;
-- Otherwise (idle / no CRI confirmation / jog just stopped): the call is swallowed locally.
-
-Before a new motion (`Move` / `MovJ` / `MovL` / `MovC` / `MovCircle` / `MoveTo` / `StartJog`),
-the SDK checks for a paused motion first: if present it stops internally and waits for the
-robot to settle before sending the new motion. No extra stop is sent in normal operation.
-
 ```python
 robot.StopRobotMove(time_ms=200)   # blocks for about 455 ms
 robot.MovJSync(target, speed=50, acceleration=500)
-robot.StopRobotMove(force=True)    # force-stop an executing motion
 ```
 
 **Returns:** N/A

@@ -15,7 +15,6 @@ from .exceptions import CodroidError, CodroidNetworkError, CodroidTimeoutError
 from .define import *
 from .utils import is_valid_variable_name
 from .cri_realtime_packet_parser import CRI_PACKET_SIZE, CriStreamHandler
-from ._motion_guard import MotionGuard
 
 
 class CodroidSession:
@@ -48,10 +47,6 @@ class CodroidSession:
         self._last_cri_received_utc: float = 0.0  # time.monotonic() of last CRI packet
         # 运动目标里的外部轴数量；None 时按 CRI 返回的逻辑轴数校验。
         self._external_axis_target_count: Optional[int] = None
-        # 运动状态防护：记录暂停中的运动，保证 stop / 新运动的下发顺序正确。
-        self._motion_guard = MotionGuard()
-        # 串行化运动类指令（预清理 + 下发），避免多线程竞争导致状态错乱。
-        self._motion_op_lock = threading.RLock()
 
     def _send_command(self, ty: str, db: Any = None) -> CommonResponse:
         """
@@ -225,7 +220,6 @@ class CodroidSession:
                     parsed = handler.parse_packet(data)
                     self.cri_cache = parsed
                     self._last_cri_received_utc = time.monotonic()
-                    self._motion_guard.on_cri(parsed.status)
                 except socket.timeout:
                     continue
                 except Exception as e:
@@ -746,32 +740,20 @@ class CodroidSession:
             "coorType": int(coor_type),
             "coorId": coor_id
         }
-        with self._motion_op_lock:
-            # 暂停中的旧运动或进行中的点动必须先清理，否则新点动会跳变。
-            self._prepare_new_motion("Robot/jog")
-            # 点动报错不视为「暂停中的运动」：点动没有暂停轨迹需要清理，
-            # 误标暂停反而会在下一次运动前补发 Robot/stop 引起跳变。
-            response = self._send_command("Robot/jog", db)
-            self._motion_guard.mark_jog_started()
-            return response
+        return self._send_command("Robot/jog", db)
 
     def StopJog(self) -> CommonResponse:
         """
         11.2 停止点动 / Stop robot jogging.
         """
-        with self._motion_op_lock:
-            response = self._send_command("Robot/stopJog", "")
-            self._motion_guard.mark_jog_stopped()
-            return response
+        return self._send_command("Robot/stopJog", "")
 
     def JogHeartbeat(self) -> CommonResponse:
         """
         11.3 点动心跳 / Jog heartbeat.
         需在点动期间每隔 0.5s 发送一次。
         """
-        response = self._send_command("Robot/jogHeartbeat", "")
-        self._motion_guard.mark_jog_heartbeat()
-        return response
+        return self._send_command("Robot/jogHeartbeat", "")
 
     def MoveTo(
         self,
@@ -787,25 +769,7 @@ class CodroidSession:
         db: Dict[str, Any] = {"type": int(move_type)}
         if target is not None:
             db["target"] = target.to_dict()
-
-        is_stop = int(move_type) == int(MoveToType.STOP)
-        with self._motion_op_lock:
-            if not is_stop:
-                # 暂停中的旧运动必须先 stop 清理，否则 moveTo 会从旧轨迹跳变。
-                self._prepare_new_motion("Robot/moveTo")
-            try:
-                response = self._send_command("Robot/moveTo", db)
-            except (CodroidNetworkError, CodroidTimeoutError):
-                raise
-            except CodroidError:
-                if not is_stop:
-                    self._motion_guard.mark_motion_command_failed()
-                raise
-            if is_stop:
-                self._motion_guard.mark_motion_stopped(MotionGuard.SOURCE_MOVE_TO)
-            else:
-                self._motion_guard.mark_motion_sent(MotionGuard.SOURCE_MOVE_TO)
-            return response
+        return self._send_command("Robot/moveTo", db)
 
     def MoveToHeartbeat(self) -> CommonResponse:
         """11.5 moveTo 心跳（C# ``MoveToHeartbeat``）。"""
@@ -820,10 +784,7 @@ class CodroidSession:
         Returns:
             CommonResponse: 响应对象 / Response object.
         """
-        with self._motion_op_lock:
-            response = self._send_command("Robot/moveTo", {"type": MoveToType.STOP})
-            self._motion_guard.mark_motion_stopped(MotionGuard.SOURCE_MOVE_TO)
-            return response
+        return self._send_command("Robot/moveTo", {"type": MoveToType.STOP})
 
     def SetManualMoveRate(self, rate: int) -> CommonResponse:
         """
@@ -896,99 +857,7 @@ class CodroidSession:
     def _send_move_commands(self, commands: List[Dict[str, Any]]) -> CommonResponse:
         """内部：发送 ``Robot/move`` 指令列表。"""
         self._validate_move_external_axes(commands)
-        with self._motion_op_lock:
-            # 运动报错后内核只接受 resume / stop：先清掉暂停中的旧运动再下发新运动。
-            self._prepare_new_motion("Robot/move")
-            try:
-                response = self._send_command("Robot/move", commands)
-            except (CodroidNetworkError, CodroidTimeoutError):
-                raise
-            except CodroidError:
-                self._motion_guard.mark_motion_command_failed()
-                raise
-            self._motion_guard.mark_motion_sent(MotionGuard.SOURCE_MOVE)
-            return response
-
-    # --- 运动状态防护 / Motion state guard ---
-
-    def _prepare_new_motion(self, op_name: str) -> None:
-        """
-        新运动下发前的状态清理 / Pre-flight before a new motion command.
-
-        * 当前运动处于暂停状态 → 内部 ``Robot/stop``，等待停稳后再由调用方下发新运动；
-        * 点动仍在进行 → 用 ``Robot/stopJog`` 结束点动（``Robot/stop`` 会破坏后续轨迹）；
-        * 正常空闲 / 运动中 → 不发送任何 stop（多余的 stop 会导致下一次运动跳变）。
-        """
-        guard = self._motion_guard
-
-        if guard.is_paused():
-            if self.debug:
-                print(f"[motion-guard] {op_name}: 检测到暂停中的运动，内部先 stop 清理")
-            self._stop_robot_move_internal(guard.recovery_stop_time_ms)
-            try:
-                self._wait_motion_settled(op_name)
-            except CodroidError:
-                # 未确认停稳：重新标记暂停，下次仍会先 stop，绝不带病下发新运动。
-                guard.mark_paused()
-                raise
-            return
-
-        if guard.is_jog_active():
-            if self.debug:
-                print(f"[motion-guard] {op_name}: 点动进行中，先 stopJog")
-            self.StopJog()
-            self._wait_motion_settled(op_name)
-            return
-
-        if guard.jog_stop_recent():
-            # 点动刚结束（可能还在减速）：等待停稳后再下发，不要补发 Robot/stop。
-            self._wait_motion_settled(op_name)
-
-    def _wait_motion_settled(self, op_name: str, timeout: float = 2.0) -> None:
-        """
-        stop 之后等待 CRI 确认机器人停稳 / Wait until CRI reports not moving.
-
-        没有可用的 CRI 数据时，退化为依赖 ``StopRobotMove`` 的阻塞时长。
-        若超时仍在运动，则拒绝继续下发新运动，避免指令跳变。
-        """
-        guard = self._motion_guard
-        if not guard.cri_is_fresh():
-            return
-
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if not guard.cri_is_fresh():
-                # CRI 中断，无法继续确认；交给控制器侧的 stop 阻塞时长兜底。
-                return
-            snapshot = self.cri_cache
-            if snapshot is not None and not snapshot.status.is_moving:
-                return
-            time.sleep(0.02)
-
-        raise CodroidError(
-            f"{op_name}: 停止后机器人仍处于运动状态，已阻止下发新的运动指令（避免指令跳变）。"
-        )
-
-    @staticmethod
-    def _motion_noop_response(ty: str) -> CommonResponse:
-        """本地吞掉指令时返回的成功响应 / Synthetic success for a swallowed command."""
-        return CommonResponse(id=0, ty=ty, db=None, err=None)
-
-    def _stop_robot_move_internal(self, time_ms: int) -> CommonResponse:
-        """
-        内部停止运动（不经过 ``StopRobotMove`` 的吞掉逻辑）。
-
-        控制器收到 stop 并完成减速后才返回；成功即表示暂停轨迹已清理。
-        """
-        start = time.monotonic()
-        response = self._send_command("Robot/stop", {"time": int(time_ms)})
-        # 总阻塞 time + 255ms（含请求应答耗时）
-        remaining = (int(time_ms) + 255) / 1000.0 - (time.monotonic() - start)
-        if remaining > 0:
-            time.sleep(remaining)
-        self._motion_guard.mark_motion_stopped()
-        self._motion_guard.clear_paused()
-        return response
+        return self._send_command("Robot/move", commands)
 
     def _motion_instruction_item(
         self,
@@ -1157,74 +1026,23 @@ class CodroidSession:
     def PauseRobotMotion(self) -> CommonResponse:
         """
         11.9 暂停运动 / Pause robot motion（C# ``PauseRobotMotion``）。
-
-        暂停后内核只接受 resume / stop；下一次运动指令会由 SDK 自动先 stop 清理。
         """
-        with self._motion_op_lock:
-            response = self._send_command("Robot/pause", "")
-            self._motion_guard.mark_paused()
-            return response
+        return self._send_command("Robot/pause", "")
 
     def ResumeRobotMotion(self) -> CommonResponse:
         """11.10 恢复运动 / Resume robot motion（C# ``ResumeRobotMotion``）。"""
-        with self._motion_op_lock:
-            response = self._send_command("Robot/resume", "")
-            self._motion_guard.mark_resumed()
-            return response
+        return self._send_command("Robot/resume", "")
 
-    def StopRobotMove(self, time_ms: int = 0, force: bool = False) -> CommonResponse:
+    def StopRobotMove(self, time: float = 0) -> CommonResponse:
         """
         11.11 停止运动 / Stop robot move（C# ``StopRobotMove``）。
-
-        仅在「确有运动需要停止」时下发 ``Robot/stop``：
-
-        * 当前运动处于暂停状态 → 下发 stop 清理暂停轨迹（恢复用）；
-        * 点动进行中 → 自动映射为 ``StopJog``（``Robot/stop`` 会破坏后续运动轨迹）；
-        * 运动刚下发（启动宽限期内）或 CRI 确认 ``InMotion`` → 保持原有停止能力；
-        * 其余情况（空闲 / 无 CRI 可确认 / 点动刚结束）→ **本地吞掉**，不下发控制器。
-
-        静默丢弃空闲状态下的 stop 是为了避免客户在每次 mov 前调用 stop 时，
-        控制器收到多余 ``Robot/stop`` 而导致下一次指令跳变（点动 → stop → 运动）。
-        确需强制下发（例如紧急停止正在执行的运动）时传 ``force=True``。
-
-        Args:
-            time_ms: 停止 / 减速时间 (ms)，以 ``db.time`` 下发。
-            force: True 时跳过本地吞掉逻辑，始终下发 ``Robot/stop``。
-
-        Returns:
-            CommonResponse: 响应对象；本地吞掉时返回构造的成功响应。
+        发送 ``Robot/stop`` 后本地阻塞 ``time + 255`` ms。
         """
-        guard = self._motion_guard
-
-        with self._motion_op_lock:
-            if force or guard.is_paused():
-                return self._stop_robot_move_internal(time_ms)
-
-            if guard.is_jog_active():
-                # 点动必须用 stopJog 结束；Robot/stop 会让后续运动从旧轨迹跳变。
-                try:
-                    return self.StopJog()
-                except (CodroidNetworkError, CodroidTimeoutError):
-                    raise
-                except CodroidError as exc:
-                    # 点动可能已被控制器自动结束；stop 语义上按成功处理。
-                    if self.debug:
-                        print(f"[motion-guard] StopRobotMove -> StopJog 失败，按已停止处理: {exc}")
-                    self._motion_guard.mark_jog_stopped()
-                    return self._motion_noop_response("Robot/stopJog")
-
-            if guard.jog_stop_recent():
-                # 点动刚结束：此时的 Robot/stop 会破坏后续轨迹（点动→stop→运动 跳变）。
-                if self.debug:
-                    print("[motion-guard] 点动刚结束，StopRobotMove 已本地吞掉（不下发控制器）")
-                return self._motion_noop_response("Robot/stop")
-
-            if guard.is_motion_active():
-                return self._stop_robot_move_internal(time_ms)
-
-            if self.debug:
-                print("[motion-guard] 无暂停/执行中的运动，StopRobotMove 已本地吞掉（不下发控制器）")
-            return self._motion_noop_response("Robot/stop")
+        if time < 0:
+            raise CodroidError(f"time 须 >= 0，收到 {time}")
+        response = self._send_command("Robot/stop", "")
+        time.sleep((time + 255) / 1000.0)
+        return response
 
     # --- 11b. 阻塞式运动接口 / Synchronous (Blocking) Motion ---
 
@@ -1342,10 +1160,6 @@ class CodroidSession:
                 motion_started = True
 
             if snapshot.status.collision_stop or snapshot.status.is_emergency_stop or snapshot.status.has_alarm:
-                if snapshot.status.collision_stop or snapshot.status.has_alarm:
-                    # 运动因碰撞 / 报警中断时内核可能处于暂停状态，
-                    # 下一次运动前必须先 stop 清理，否则会从旧轨迹跳变。
-                    self._motion_guard.mark_paused()
                 raise CodroidError(
                     f"{op_name} failed: abnormal state detected "
                     f"(CollisionStopped={snapshot.status.collision_stop}, "
@@ -1368,7 +1182,6 @@ class CodroidSession:
             if had_motion and still:
                 settled += 1
                 if settled >= options.settled_samples:
-                    self._motion_guard.mark_motion_stopped()
                     return
             else:
                 settled = 0
@@ -1538,11 +1351,7 @@ class CodroidSession:
         Returns:
             CommonResponse: 响应对象 / Response object.
         """
-        with self._motion_op_lock:
-            response = self._send_command("Robot/switchOn", "")
-            # 上下使能会清空控制器运动内核，本地暂停/运动状态一并复位。
-            self._motion_guard.reset()
-            return response
+        return self._send_command("Robot/switchOn", "")
 
     def SwitchOff(self) -> CommonResponse:
         """
@@ -1551,10 +1360,7 @@ class CodroidSession:
         Returns:
             CommonResponse: 响应对象 / Response object.
         """
-        with self._motion_op_lock:
-            response = self._send_command("Robot/switchOff", "")
-            self._motion_guard.reset()
-            return response
+        return self._send_command("Robot/switchOff", "")
 
     def ToManual(self) -> CommonResponse:
         """

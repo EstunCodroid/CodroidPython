@@ -965,7 +965,7 @@ def ResumeRobotMotion(self) -> CommonResponse
 #### StopRobotMove
 
 ```python
-def StopRobotMove(self, time_ms: int = 0, force: bool = False) -> CommonResponse
+def StopRobotMove(self, time_ms: int = 0) -> CommonResponse
 ```
 
 停止当前运动。固件 2.4.2.11 起接口由 `Robot/stopMove` 更名为 `Robot/stop`，
@@ -974,26 +974,13 @@ def StopRobotMove(self, time_ms: int = 0, force: bool = False) -> CommonResponse
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `time_ms` | `int` | `0` | 停止/减速时间（ms），请求中以 `db.time` 下发；`0` 为立即停止 |
-| `force` | `bool` | `False` | 跳过本地吞掉逻辑，始终下发 `Robot/stop` |
 
 **阻塞行为：** 发送指令后阻塞 `time_ms + 255` ms（255 ms 为通信与控制器处理余量），
 确保机器人完全停稳后再返回；返回后可立即下发下一条运动指令。
 
-**运动状态防护：** 仅当存在需要停止的运动时才下发 `Robot/stop`：
-
-- 当前运动处于暂停状态（运动报错 / `PauseRobotMotion` / 碰撞或报警中断）：下发 stop 清理暂停轨迹；
-- 点动进行中：自动映射为 `StopJog`（`Robot/stop` 会破坏后续轨迹）；
-- 运动刚下发（启动宽限期内）或 CRI 确认 `InMotion`：保持原有停止能力；
-- 其余情况（空闲 / 无 CRI 可确认 / 点动刚结束）：本地吞掉，不下发控制器。
-
-新运动（`Move` / `MovJ` / `MovL` / `MovC` / `MovCircle` / `MoveTo` / `StartJog`）下发前，
-SDK 会自动检查是否存在暂停中的运动：若有，先内部 stop 并等待停稳，再下发新运动；
-正常状态下不会额外发送 stop。
-
 ```python
 robot.StopRobotMove(time_ms=200)   # 阻塞约 455 ms
 robot.MovJSync(target, speed=50, acceleration=500)
-robot.StopRobotMove(force=True)    # 强制停止正在执行的运动
 ```
 
 **返回值：** 无

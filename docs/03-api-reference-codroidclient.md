@@ -412,32 +412,10 @@ def ResumeRobotMotion(self) -> CommonResponse
 ### StopRobotMove
 
 ```python
-def StopRobotMove(self, time_ms: int = 0, force: bool = False) -> CommonResponse
+def StopRobotMove(self, time: float = 0) -> CommonResponse
 ```
 
-停止当前运动（固件 2.4.2.11+：`Robot/stop`，旧名 `Robot/stopMove`）。
-`time_ms` 为停止/减速时间（ms），以 `db.time` 下发；方法会阻塞 `time_ms + 255` ms，
-确保机器人停稳后再返回。
-
-**运动状态防护**
-
-- 当前运动处于暂停状态（运动中报错 / `PauseRobotMotion` / 碰撞或报警中断）：
-  下发 `Robot/stop` 清理暂停轨迹，随后可安全下发新运动。
-- 点动进行中：自动映射为 `StopJog`（`Robot/stop` 会破坏后续轨迹）。
-- 运动刚下发（启动宽限期内）或 CRI 确认 `InMotion`：保持原有停止能力。
-- 其余情况（空闲 / 无 CRI 可确认 / 点动刚结束）：**本地吞掉**，不下发控制器
-  （返回构造的成功响应）。这避免了「每次 mov 前先 stop」在正常状态下给控制器
-  发送多余 `Robot/stop`，导致「点动 → stop → 运动」跳变。
-- 需要强制下发 stop（例如无 CRI 时停止正在执行的运动）时传 `force=True`。
-
-```python
-robot.StopRobotMove()               # 无暂停/执行中运动时本地吞掉
-robot.StopRobotMove(force=True)     # 强制下发 Robot/stop
-```
-
-> 新运动指令（`Move` / `MovJ` / `MovL` / `MovC` / `MovCircle` / `MoveTo` / `StartJog`）
-> 下发前会自动检测暂停状态：若存在暂停中的运动，先内部 stop 并等待停稳，再下发新运动；
-> 正常状态下不会额外发送任何 stop。
+停止当前运动。发送 `Robot/stop` 后本地阻塞 `time + 255` ms；`time` 仅用于等待机器人完全停稳，不包含在请求数据中。
 
 ---
 

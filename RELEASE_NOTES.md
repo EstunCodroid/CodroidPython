@@ -1,27 +1,5 @@
 # Codroid Python SDK 版本说明
 
-## 未发布 — 运动暂停状态防护（防止指令跳变）
-
-### 行为变更
-
-- **`StopRobotMove(time_ms=0, force=False)` 仅在确有运动需要停止时下发 `Robot/stop`**：
-  - 运动处于暂停状态（运动中报错 / `PauseRobotMotion` / 碰撞或报警中断）→ 下发 stop 清理暂停轨迹；
-  - 点动进行中 → 自动映射为 `StopJog`（`Robot/stop` 会破坏后续轨迹）；
-  - 运动刚下发（启动宽限期内）或 CRI 确认 `InMotion` → 保留原有停止能力；
-  - 其余情况（空闲 / 无 CRI 可确认 / 点动刚结束）→ **本地吞掉**，不下发控制器。
-  - 需要强制停止正在执行的运动时传 `force=True`。
-
-### 新增
-
-- **运动状态防护**：`Move` / `MovJ` / `MovL` / `MovC` / `MovCircle` / `MoveTo` / `StartJog`
-  下发前自动检测暂停中的运动。若存在，内部先 `Robot/stop` 并等待 CRI 确认停稳后再下发新运动；
-  正常状态下不会额外发送 stop，避免「每次 mov 前先 stop」造成的「点动 → stop → 运动」跳变。
-- 运动报错、碰撞 / 报警中断、`PauseRobotMotion` 会标记暂停状态；`StopRobotMove`、
-  `ResumeRobotMotion`、`SwitchOn` / `SwitchOff` 会清除该状态。
-- CRI 在运动过程中上报碰撞 / 报警时，即使机器人已经停下，也会判定为暂停。
-
----
-
 ## 2.1.13 — 搜孔落孔判据改版
 
 ### Breaking Change

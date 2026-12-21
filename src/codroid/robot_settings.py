@@ -1,5 +1,5 @@
 """
-机器人设置界面参数（协议 19.1~19.7，对齐 C# ``RobotSettings.cs``）。
+机器人设置界面参数（协议 19，对齐 C# ``RobotSettings.cs``）。
 """
 from __future__ import annotations
 
